@@ -1,7 +1,13 @@
 {
   "schemaVersion": 1,
-  "defaultModel": "gemini-4-hydrogen",
+  "defaultModel": "gemini-helium",
   "models": [
+    {
+      "id": "gemini-helium",
+      "label": "Gemini Helium",
+      "thinkingLevels": ["minimal", "low", "medium", "high", "xhigh"],
+      "defaultThinkingLevel": "high"
+    },
     {
       "id": "gemini-4-hydrogen",
       "label": "Gemini 4 Hydrogen",
