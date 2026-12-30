@@ -1,0 +1,122 @@
+<!-- 初期設定セクション -->
+<section class="section" id="setup">
+  <div class="section-header">
+    <h2><i class="fas fa-cog" aria-hidden="true"></i> 初期設定</h2>
+  </div>
+  <div class="section-content">
+    <p>使い始める前に、API キーの登録（推奨）と保存先のデータベースシート作成を行ってください。</p>
+
+    <h3>APIキーの設定</h3>
+    <p>
+      どちらのキーも未設定で使い始められますが、<strong>両方の設定を推奨します</strong>。<strong>Gemini API キー</strong>は、アプリ内での検索式の作成と「Geminiで絞る」などの調整に使います。未設定のときは「<strong>チャットAIで作成</strong>」で検索できます（「PubMed論文検索」を参照）。<strong>NCBI API キー</strong>は、安定して利用するため<strong>設定を強く推奨します</strong>。
+    </p>
+
+    <ol class="steps-list">
+      <li>
+        サイドメニューの「<i class="fas fa-cog" aria-hidden="true"></i> システム設定」を開きます。
+      </li>
+      <li>
+        各入力欄の下にあるリンクから取得した API キーを入力します。
+        <ul>
+          <li>
+            <strong>Gemini API キー（推奨）</strong>：<a href="https://aistudio.google.com/welcome" target="_blank" rel="noopener noreferrer">Google AI Studio</a> から取得できます。
+          </li>
+          <li>
+            <strong>NCBI API キー（強く推奨・無料）</strong>：<a href="https://account.ncbi.nlm.nih.gov/" target="_blank" rel="noopener noreferrer">NCBI アカウントページ</a> にログインし、アカウント設定から発行できます。
+          </li>
+        </ul>
+      </li>
+      <li>
+        「<strong>APIキーを保存</strong>」をクリックします。片方だけ入力して保存しても、もう片方の保存済みキーは消えません。
+      </li>
+    </ol>
+
+    <div class="caution">
+      <div class="caution-title">NCBI API キーの設定を強く推奨する理由</div>
+      <p>
+        NCBI API キーが未設定の場合、PubMed へのリクエストは Google Apps Script の共有サーバー（共有 IP アドレス）から送られます。他の利用者のアクセスと合算されて毎秒 3 件の上限に達しやすく、「アクセスが上限を超えました（HTTP 429）」エラーが発生しやすくなります。
+      </p>
+      <p>
+        無料の NCBI API キーを設定するとキー単位でカウントされ（毎秒 10 件まで）、他の利用者の影響を受けずに安定して検索・取得できます。ぜひ登録してご利用ください。
+      </p>
+    </div>
+
+    <div class="note">
+      <div class="note-title">APIキーの保管について</div>
+      <p>
+        セキュリティのため、保存後に入力欄は空に戻り、登録済みのキー文字列は画面に表示されません。登録状態は入力欄右上のバッジ（「設定済み」または「未設定（推奨）」）で確認できます。
+      </p>
+      <p>
+        保存したキーを消すときは、バッジの横の「<strong>削除</strong>」を押します。入力欄を空にして保存しても、保存済みのキーは消えません。
+      </p>
+    </div>
+
+    <div class="caution">
+      <div class="caution-title">PubMeet のスプレッドシートは、他の人と共有しないでください</div>
+      <p>
+        API キーは、PubMeet のスプレッドシートに付属するプログラム（Apps Script）の設定に保存されています。スプレッドシートを共有すると、<strong>「閲覧者」としての共有でも、あなたの API キーを他の人に使われるおそれがあります</strong>。「編集者」として共有すると、キーの文字列そのものも見られます。
+      </p>
+      <p>目的に合わせて、次の方法を使ってください。</p>
+      <ul>
+        <li><strong>PubMeet を紹介したい</strong>：自分のスプレッドシートではなく、<a href="https://github.com/Sierra117-KF/pubmeet-public/blob/main/SETUP.md" target="_blank" rel="noopener noreferrer">導入手順書</a>のリンクを伝えます。使う人が配布版をそれぞれコピーし、自分の API キーを登録します。</li>
+        <li><strong>論文リストを渡したい</strong>：「データベース管理」の「<strong>ダウンロード</strong>」で Excel / CSV ファイルにして渡します。</li>
+        <li><strong>論文リストをスプレッドシートで共有したい</strong>：データベースシートのタブを右クリックし、「<strong>コピー先 → 新しいスプレッドシート</strong>」で作った<strong>別のスプレッドシート</strong>を共有します（プログラムと API キーは含まれません）。</li>
+      </ul>
+      <p>
+        <strong>すでに共有してしまったとき</strong>は、共有を解除したうえで、Google AI Studio や NCBI のページで<strong>古い API キーを無効にし、新しいキーを発行</strong>して登録し直してください。PubMeet の「削除」ボタンは保存したキーを消すだけで、キー自体は無効になりません。
+      </p>
+    </div>
+
+    <h3>AIモデルの設定</h3>
+    <p>
+      「システム設定」ページの「Geminiモデル設定（検索式生成・調整用）」では、検索式の作成・調整に使うモデルと <strong>Reasoning effort（思考の深さ）</strong>を選べます。
+    </p>
+    <ul>
+      <li>迷った場合は既定のままで問題ありません。普段使いは高速なモデルと低〜中程度の effort で十分ですが、複雑な条件の検索式を作りたいときは上位モデルや高めの effort を選ぶと精度が上がりやすくなります（その分、待ち時間と利用料金は増えます）。</li>
+      <li>利用できるモデル一覧は自動で最新化されます。選んだモデルが混雑・利用上限・一時的なエラーなどで使えない場合は、一覧の次のモデルから順に自動で切り替えて処理を続け、切り替えた理由とモデル名を画面右下に表示します（設定で選んだモデルは変わりません）。使えなかったモデルはしばらく後回しになり、時間がたつと自動で元に戻ります。1 日あたりの利用上限はモデルごとに分かれていて、日本時間の 16〜17 時頃にリセットされます。</li>
+      <li>変更後は「<strong>モデル設定を保存</strong>」をクリックしてください。</li>
+    </ul>
+
+    <h3>データベースシートの作成</h3>
+    <p>論文を保存するには、少なくとも 1 つのデータベースシートが必要です。</p>
+    <ol class="steps-list">
+      <li>
+        サイドメニューの「<i class="fas fa-database" aria-hidden="true"></i> データベース管理」を開き、画面上部の「<strong>新規シート作成</strong>」をクリックします（検索結果の保存先欄の横からも作成できます）。
+      </li>
+      <li>
+        わかりやすいシート名（例：<code>Diabetes_Research</code>）を入力し、「<strong>作成する</strong>」をクリックします。
+      </li>
+    </ol>
+    <p>
+      シート名は 100 文字以内で指定してください。既存のシート名やシステム用シート名（<code>PubMed_Output</code>、<code>Search_History</code>、<code>Database_Template</code>）と同じ名前は使えません。
+    </p>
+
+    <h3>新しいバージョンへの移行</h3>
+    <p>
+      アプリ本体の修正や新機能は、コピー済みのスプレッドシートへは自動で反映されません（自動で更新されるのは AI モデルの一覧だけです）。新しいバージョンが公開されると、サイドメニューの「<i class="fas fa-code-branch" aria-hidden="true"></i> バージョン情報」に「<strong>更新あり</strong>」のバッジが表示されます。
+    </p>
+    <ol class="steps-list">
+      <li>
+        「バージョン情報」ページの「<strong>最新の配布版を開く</strong>」を押し、表示された確認画面の「<strong>コピーを作成</strong>」で自分の Google ドライブへコピーします。
+      </li>
+      <li>
+        新しいコピーで「拡張機能 → Apps Script」を開いてウェブアプリとしてデプロイし、アクセスを承認します。
+      </li>
+      <li>
+        新しい PubMeet の「システム設定」で API キー（と必要に応じてモデル設定）を保存します。キーや設定は引き継がれません。
+      </li>
+      <li>
+        これまでのスプレッドシートで移行したいデータベースシートのタブを右クリックし、「<strong>コピー先 → 既存のスプレッドシート</strong>」から新しいコピーを選びます。
+      </li>
+      <li>
+        新しいスプレッドシートで、コピーされたシート名に付いている「のコピー」を消して元の名前に戻します（検索履歴を残したい場合は <code>Search_History</code> も同じ手順で移行し、新しいコピーにもともとある <code>Search_History</code> を削除してから名前を戻します）。
+      </li>
+    </ol>
+    <div class="note">
+      <div class="note-title">移行時の注意</div>
+      <p>
+        シートをコピーすると、論文データ・日本語訳・撤回情報もそのまま引き継がれます。一時保管シート（<code>PubMed_Output</code>）は移行不要です。新しいコピーで問題なく表示できることを確認してから、旧スプレッドシートの利用を終えてください。
+      </p>
+    </div>
+  </div>
+</section>

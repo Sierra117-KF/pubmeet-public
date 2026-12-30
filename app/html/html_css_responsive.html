@@ -1,0 +1,936 @@
+<style>
+  /* html_css_responsive: レスポンシブ — 992px / 768px / 480px（全スタイルファイル分を集約）
+   * html_index.html の <head> で base → components → modals → pages → database → search → responsive の順に読み込む。
+   * 同じ詳細度のルールは後に読み込んだ方が勝つ。ファイルの読み込み順と、ファイル内の並び順を入れ替えない。 */
+
+  /* ============================================================
+   * レスポンシブ — 992px（コンパクトデスクトップ／タブレット横）
+   * ============================================================ */
+  @media (max-width: 992px) {
+    .sidebar {
+      width: 236px;
+    }
+
+    .nav-item {
+      padding: 11px 12px;
+    }
+
+    .nav-item i {
+      margin-right: 8px;
+    }
+
+    .main-content {
+      margin-left: 236px;
+      padding: 24px 20px 40px;
+    }
+
+    .db-selector-bar {
+      flex-wrap: wrap;
+    }
+
+    .search-sheet-selector {
+      flex-wrap: wrap;
+    }
+
+    .db-filter-advanced-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  /* ============================================================
+   * レスポンシブ — 768px（タブレット縦・スマートフォン）
+   * ============================================================ */
+  /* 画面下の操作バーは、下の 768px の中でだけ表示する */
+  .mobile-action-bar {
+    display: none;
+  }
+
+  @media (max-width: 768px) {
+    .mobile-header {
+      display: flex;
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 56px;
+      background: var(--dark-surface);
+      align-items: center;
+      padding: 0 8px;
+      z-index: 98;
+      box-shadow: var(--shadow-sm);
+      gap: 8px;
+    }
+
+    .mobile-header-toggle {
+      background: transparent;
+      border: none;
+      color: var(--primary-dark);
+      font-size: 1.05rem;
+      cursor: pointer;
+      width: 44px;
+      height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: var(--radius-sm);
+      transition: background-color 0.15s ease;
+      flex-shrink: 0;
+      position: relative;
+    }
+
+    .mobile-header-toggle:hover {
+      background-color: var(--primary-ghost);
+    }
+
+    .mobile-header-title {
+      flex: 1;
+      text-align: center;
+      font-size: 1.15rem; /* ページ名なので、本文の見出し（.section-header h2 の 1.1rem）より小さくしない */
+      font-weight: 700;
+      color: var(--dark-text);
+      letter-spacing: -0.01em;
+      margin-right: 44px; /* 左のメニューボタンと同じ幅を空け、文字を中央に置く */
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .sidebar-close-btn {
+      display: flex;
+    }
+
+    .sidebar {
+      top: 10px;
+      bottom: 10px;
+      left: 10px;
+      width: min(272px, calc(100vw - 24px));
+      height: auto;
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--dark-border);
+      box-shadow: var(--shadow-lg);
+      transform: translateX(calc(-100% - 20px));
+    }
+
+    .sidebar.open {
+      transform: translateX(0);
+    }
+
+    /* 画面下の操作バーの表示中だけ、その高さぶん通知と最下部の余白を上へ逃がす
+     * （クラスは html_js_main の createMobileActionBar が付け外しする） */
+    html.has-mobile-action-bar {
+      --mobile-action-bar-space: 64px;
+    }
+
+    /* 本文は画面の端まで広げ、セクションの間を背景の帯で区切る。上は上部バー（56px）＋帯（10px）。
+     * 下は通知ドック（トースト・進捗カード）の表示中だけ、html_js_jobs.html が
+     * 計測した占有高さ（--floating-notice-offset）ぶん広げて最下部 UI の重なりを防ぐ */
+    .main-content {
+      margin-left: 0;
+      padding: 66px 0 36px;
+      padding-bottom: calc(
+        max(36px, var(--floating-notice-offset, 0px)) +
+        var(--mobile-action-bar-space, 0px) + env(safe-area-inset-bottom, 0px)
+      );
+      transition: padding-bottom 0.2s ease;
+      overflow-x: hidden;
+      max-width: 100vw;
+    }
+
+    /* モバイルではページ名を上部バーに出すため、見出しと説明文（.page-header ごと）を隠して
+     * 本文を上に詰める。説明文はデスクトップでだけ表示する。 */
+    .page-header {
+      display: none;
+    }
+
+    .section {
+      --section-pad-y: 20px;
+      --section-pad-x: 16px;
+      --section-radius: 0;
+      margin-bottom: 10px; /* html_js_jobs の MOBILE_NOTICE_EXTRA_GAP_PX がこの値を前提にしている */
+      scroll-margin-top: 66px; /* 上部バーの下に隠れない位置までスクロールさせる */
+    }
+
+    .section-header h2 {
+      font-size: 1.1rem;
+    }
+
+    .form-row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 14px;
+    }
+
+    .db-selector-bar {
+      position: relative;
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .db-selector-main {
+      flex: none;
+    }
+
+    /* 「新規シート作成」はたまにしか使わないので、欄の見出しと同じ行の右端に文字だけで置く */
+    .db-selector-create,
+    .search-sheet-create-btn {
+      position: absolute;
+      top: -10px; /* 44px の押す場所の中央を、見出しの行の中央にそろえる */
+      right: 0;
+    }
+
+    /* 保存先の面（.search-save-bar）は自分の余白を持つので、その分だけ内側に置く */
+    .search-sheet-create-btn {
+      top: 2px;
+      right: var(--section-pad-x);
+    }
+
+    .db-selector-create .btn,
+    .search-sheet-create-btn {
+      min-height: 44px;
+      padding: 6px 4px;
+      font-size: 0.8125rem;
+      background-color: transparent;
+      border-color: transparent;
+    }
+
+    .db-selector-create .btn:hover,
+    .search-sheet-create-btn:hover {
+      background-color: var(--btn-tonal-bg); /* 文字だけのボタン（.btn-text）とそろえる */
+    }
+
+    /* 右端の「新規シート作成」（44px）が、すぐ下の選択欄と「更新」に重ならない分だけ空ける */
+    .db-selector-label {
+      margin-bottom: 11px;
+    }
+
+    .search-save-sheet-label {
+      margin-bottom: 4px;
+    }
+
+    .search-sheet-selector {
+      flex: none;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    /* 縦並びでは flex-basis（200px）が高さとして効くため解除する */
+    .search-sheet-selector select.form-control {
+      flex: none;
+    }
+
+    .db-sheet-banner {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 12px;
+    }
+
+    .db-sheet-banner-info {
+      flex: none;
+    }
+
+    /* シートの操作 3 つを横 1 列に並べる（収まるようにアイコンを省く） */
+    .db-sheet-actions {
+      width: 100%;
+    }
+
+    .db-sheet-actions .btn {
+      flex: 1 1 auto;
+      padding: 6px 8px;
+      font-size: 0.8125rem;
+    }
+
+    .db-sheet-actions .fa-language,
+    .db-sheet-actions .btn .fa-download {
+      display: none;
+    }
+
+    /* 320px 前後で次の行へ折り返しても右端に置き、右端を基準に開くメニューを画面内に収める */
+    .db-sheet-actions .db-more-menu {
+      flex: 0 0 auto;
+      margin-left: auto;
+    }
+
+    .search-form-actions {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    /* 横に 2 つ並ぶ幅なら並べ、足りなければ 1 つずつ全幅にする */
+    .search-form-primary-actions .btn {
+      flex: 1 1 auto;
+      padding-left: 12px;
+      padding-right: 12px;
+    }
+
+    /* Gemini を 1 行目に全幅で置き、ほかのチャット AI は 2 行目に半分ずつ並べる */
+    .chat-formula-links .btn {
+      flex: 1 1 0;
+    }
+
+    .chat-formula-links .btn-primary {
+      flex-basis: 100%;
+    }
+
+    .chat-formula-actions {
+      flex-direction: column;
+    }
+
+    .chat-formula-actions .btn {
+      white-space: normal;
+    }
+
+    .chat-formula-folded .btn {
+      flex: 1 1 auto;
+    }
+
+    .search-form-secondary-actions {
+      margin-left: 0;
+      width: 100%;
+    }
+
+    /* 320px 前後でも 2 つが 1 行に収まるよう、左右の余白を詰める */
+    .search-form-secondary-actions .btn {
+      flex: 1 1 auto;
+      padding-left: 8px;
+      padding-right: 8px;
+    }
+
+    .btn-group {
+      flex-direction: column;
+      width: 100%;
+    }
+
+    .btn-group .btn,
+    .settings-section .btn {
+      width: 100%;
+    }
+
+    /* 論文一覧は内側でスクロールさせず、ページ全体のスクロールに任せる。保存などのボタンが
+     * 画面の上へ離れるので、画面下の操作バー（.mobile-action-bar）と必ず組で使う。
+     * 左右はセクションの余白（16px）を打ち消して画面の端まで広げる */
+    .results-preview,
+    .db-papers-list {
+      max-height: none;
+      overflow: visible;
+      margin: 0 -16px;
+    }
+
+    /* 左の余白は、左の線（3px）に下のボタンのフォーカス枠（外側 4px）が重ならない幅が要る
+     * （16px − ボタンの張り出し 8px − 4px = 4px） */
+    .paper-item {
+      padding: 16px;
+    }
+
+    /* 1 行目にチェックボックスと番号を置き、題名は次の行から全幅で出す */
+    .paper-item-header {
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px 8px;
+    }
+
+    .paper-number {
+      margin-top: 0;
+    }
+
+    .paper-title {
+      flex: 1 1 100%;
+      font-size: 1rem;
+    }
+
+    /* 著者名は多いと何行にもなり、検索ワード（DB の一覧だけ）は同じ検索の論文に同じ長い文が並ぶ。
+     * 一覧を流し読みしにくいので隠す（どちらも論文詳細モーダルには表示する） */
+    .paper-meta-authors,
+    .paper-meta-keyword {
+      display: none;
+    }
+
+    .paper-abstract {
+      font-size: 0.875rem;
+    }
+
+    /* 文字だけのボタンは全幅に伸ばさず右に寄せ、文字の右端を本文にそろえる */
+    .paper-item-actions {
+      gap: 4px;
+      margin: -4px -8px -8px 0;
+    }
+
+    /* 押す場所を 44px 以上にする */
+    .btn-md,
+    .btn-sm,
+    .form-control-sm,
+    .expand-btn,
+    .paper-ext-link,
+    .paper-copy-btn,
+    .paper-translate-btn,
+    .modal-select-toggle,
+    .modal-nav-button,
+    .modal-footer .btn,
+    .db-more-item,
+    .db-filter-panel .btn-sm,
+    .db-filter-panel .form-control-sm,
+    .db-filter-panel .pmc-filter-toggle,
+    .search-sheet-selector select.form-control {
+      height: auto;
+      min-height: 44px;
+    }
+
+    .formula-copy-icon-btn,
+    .close-modal,
+    .sidebar-close-btn {
+      width: 44px;
+      height: 44px;
+    }
+
+    .chat-formula-prompt summary {
+      padding-top: 12px;
+      padding-bottom: 12px;
+    }
+
+    .db-search-clear-btn {
+      right: 0;
+      width: 44px;
+      height: 44px;
+    }
+
+    .db-search-input {
+      padding-right: 44px !important; /* 基本のルールの !important に合わせる */
+    }
+
+    /* 見た目の位置を変えずに押す場所だけ広げる（広げた分を負の余白で打ち消す） */
+    .paper-select-label {
+      width: 44px;
+      height: 44px;
+      margin: -11px -11px -11px -12px;
+    }
+
+    .paper-select-checkbox {
+      width: 22px;
+      height: 22px;
+    }
+
+    /* × ボタンは見た目の大きさを変えず、透明な疑似要素で押す場所だけ 44px に広げる */
+    .formula-delta-chip-close,
+    .close-status,
+    .close-toast {
+      position: relative;
+    }
+
+    .formula-delta-chip-close::after,
+    .close-status::after,
+    .close-toast::after {
+      content: "";
+      position: absolute;
+      inset: -8px; /* 28px + 8px × 2 */
+    }
+
+    .formula-delta-chip-close::after {
+      inset: -11px; /* 22px + 11px × 2 */
+    }
+
+    /* 選ぶまで使えないボタンは隠す（翻訳ボタンは実行中も無効になるので含めない） */
+    #deselectAllSearchBtn:disabled,
+    #db-clear-selection-btn:disabled,
+    #openTransferPapersModalButton:disabled,
+    #openDeletePapersModalButton:disabled {
+      display: none;
+    }
+
+    .search-selection-buttons {
+      gap: 0 4px;
+    }
+
+    .search-selection-buttons .btn {
+      padding: 6px 8px;
+      font-size: 0.8125rem;
+    }
+
+    .search-selection-buttons .btn i {
+      display: none;
+    }
+
+    /* 文字だけのボタンの左の余白を打ち消し、文字の左端をそろえる */
+    #selectVisibleSearchBtn,
+    #db-select-visible-btn {
+      margin-left: -8px;
+    }
+
+    #translateSearchResultsBtn {
+      margin-left: auto;
+    }
+
+    /* 上限超過の警告は、検索式側ではすぐ下に同じ「Geminiで絞る」があるのでボタンを、
+     * 結果側では検索式側と同じ内容の見出しを省く（表示の切り替えは JS が display: flex を直接書く） */
+    #omittedBannerNarrowButton,
+    #results-omitted-banner > i,
+    #results-omitted-banner .omitted-warning-title {
+      display: none;
+    }
+
+    #formula-omitted-banner,
+    #results-missing-banner {
+      flex-direction: row; /* ボタンが無いので、アイコンと文を横に並べる */
+    }
+
+    #results-omitted-banner {
+      gap: 0;
+      padding: 10px 12px;
+    }
+
+    #resultsOmittedNarrowButton {
+      margin: 0 0 -6px -8px; /* 下端に、フォーカス枠（外側 4px）の分を残す */
+    }
+
+    /* 狭い幅では省く語（例: 「アブストラクト翻訳」の件数、キー操作の「(S)」） */
+    .label-desktop-only {
+      display: none;
+    }
+
+    /* 画面下の操作バー。元のボタンが上部バーの裏へ隠れたときだけ、JS が hidden を外す */
+    .mobile-action-bar:not([hidden]) {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 97; /* 上部バー（98）・サイドメニュー（100）・モーダル（1000）より後ろ */
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 16px;
+      padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+      background-color: var(--dark-surface);
+      box-shadow: var(--shadow-bar);
+    }
+
+    .mobile-action-bar-count {
+      min-width: 0;
+      font-size: 0.875rem;
+      font-weight: 700;
+      line-height: 1.4;
+    }
+
+    .mobile-action-bar-note {
+      display: block;
+      font-size: 0.75rem;
+      font-weight: 500;
+      color: var(--dark-text-secondary);
+    }
+
+    .mobile-action-bar-note:empty {
+      display: none;
+    }
+
+    .mobile-action-bar-buttons {
+      display: flex;
+      flex-shrink: 0;
+      gap: 4px;
+    }
+
+    .mobile-action-bar .btn {
+      padding: 8px 14px;
+      font-size: 0.875rem;
+    }
+
+    /* 画面下部フローティング通知ドックをモバイル幅にフィット */
+    .floating-notifications {
+      left: 12px;
+      right: 12px;
+      bottom: 12px;
+      bottom: calc(
+        12px + var(--mobile-action-bar-space, 0px) +
+        env(safe-area-inset-bottom, 0px)
+      );
+      max-width: none;
+      align-items: stretch;
+    }
+
+    /* 狭いデスクトップ幅で背景スクロールバーが消えたときの横ずれを防ぐ（スマホでは gap は 0px） */
+    html.is-modal-open .mobile-header,
+    html.is-modal-open .mobile-action-bar {
+      right: var(--modal-scrollbar-gap, 0px);
+    }
+
+    html.is-modal-open .floating-notifications {
+      right: calc(12px + var(--modal-scrollbar-gap, 0px));
+    }
+
+    .toast,
+    .status-message {
+      width: 100%;
+    }
+
+    /* 進捗カードは下部のボタンを覆いすぎないよう余白を詰め、中断ボタンは押しやすい全幅にする */
+    .status-message.is-job {
+      padding: 10px 12px;
+      gap: 10px;
+    }
+
+    .status-job-actions {
+      margin-top: 6px;
+    }
+
+    .status-cancel-btn {
+      width: 100%;
+      justify-content: center;
+    }
+
+    /* 論文詳細モーダル（タブレット・モバイル調整） */
+    .paper-modal-header {
+      padding: 16px 18px 14px;
+    }
+
+    .paper-modal-body {
+      padding: 16px 18px 18px;
+      gap: 14px;
+    }
+
+    .paper-modal-footer {
+      padding: 12px 18px;
+    }
+
+    .paper-detail-journal-row {
+      grid-template-columns: 1fr;
+      gap: 10px;
+    }
+
+    .paper-detail-year {
+      text-align: left;
+      white-space: normal;
+    }
+
+    /* モバイルでは出版年の下の行に置く */
+    .modal-retraction-badge {
+      display: flex;
+      width: fit-content;
+      margin: 6px 0 0;
+    }
+
+    .modal-key-hint {
+      display: none;
+    }
+
+    .export-options-grid,
+    .export-table-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .export-generate-action .btn {
+      width: 100%;
+    }
+
+    .transfer-mode-group {
+      grid-template-columns: 1fr;
+    }
+
+    .db-filter-row--primary .db-search-input-wrap {
+      flex: 1 1 100%;
+    }
+
+    .db-filter-primary-controls {
+      width: 100%;
+      justify-content: space-between;
+    }
+
+    /* 「絞り込み」と同じ行に収め、「条件クリア」が出たときだけ次の行へ折り返す */
+    .db-sort-wrap {
+      flex: 1 1 160px;
+      min-width: 0;
+    }
+
+    .db-sort-wrap select.form-control-sm {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .db-filter-advanced-grid {
+      grid-template-columns: 1fr;
+    }
+
+    /* ボタンが 3 つ以上あるフッターは縦に積む（主ボタンを最上段、「閉じる」を最下段） */
+    .export-citation-footer,
+    .export-citation-primary-actions {
+      flex-direction: column-reverse;
+      align-items: stretch;
+    }
+
+    /* 検索ワークベンチ・検索履歴・eLink・新着差分 */
+    .year-filter-group,
+    .formula-refine-custom {
+      flex-direction: column;
+    }
+
+    /* 縦並びでは flex-basis（160px / 180px）が高さに効いてしまうため、内容の高さに戻す */
+    .year-filter-group select,
+    .year-filter-group input {
+      flex: 0 0 auto;
+    }
+
+    /* 検索式の調整ボタン: 行の幅いっぱいに伸ばして左右の端をそろえ、論文の取得は全幅にする */
+    .formula-action-left,
+    .formula-action-right {
+      flex: 1 1 100%;
+    }
+
+    .formula-action-right .btn {
+      flex: 1 1 auto;
+    }
+
+    .formula-action-left .btn {
+      flex: 1 1 0;
+      padding-left: 8px; /* 320px 前後でも「絞る」と「広げる」が 1 行に収まる幅 */
+      padding-right: 8px;
+    }
+
+    /* 文字だけのボタンは伸ばさない（1 行に並ぶ幅もあるので、負の余白で左へ寄せると隣のボタンに密着する） */
+    .formula-action-left .btn-text {
+      flex: 0 0 auto;
+    }
+
+    .formula-autofix-banner {
+      flex-direction: column;
+    }
+
+    .formula-autofix-revert-btn {
+      align-self: flex-start;
+    }
+
+    .omitted-warning-banner {
+      flex-direction: column;
+    }
+
+    .omitted-narrow-btn {
+      align-self: flex-start;
+    }
+
+    .search-save-bar {
+      position: relative; /* 右上に置く「新規シート作成」の基準 */
+      flex-direction: column;
+      align-items: stretch;
+      gap: 8px;
+    }
+
+    .search-save-action {
+      margin-left: 0;
+      width: 100%;
+    }
+
+    .search-save-action .btn {
+      width: 100%;
+      white-space: normal; /* 非表示の件数も出ると 320px では 1 行に収まらない */
+    }
+
+    .paper-elink-buttons {
+      flex-direction: column;
+    }
+
+    .modal-elink-btn {
+      width: 100%;
+      flex: none;
+    }
+
+    .formula-delta-chip-wrap {
+      flex-direction: column;
+      align-items: flex-start;
+    }
+
+    .history-card-actions {
+      justify-content: flex-start;
+    }
+
+    .history-card-actions .btn {
+      flex: 1 1 auto;
+      justify-content: center;
+    }
+  }
+
+  /* ============================================================
+   * レスポンシブ — 480px（小型スマートフォン）
+   * ============================================================ */
+  @media (max-width: 480px) {
+    .section-header {
+      align-items: flex-start;
+    }
+
+    .chat-formula-header {
+      align-items: center; /* 見出しと × の高さをそろえる */
+    }
+
+    .section-header .tools {
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+    .form-control {
+      padding: 10px 12px;
+      font-size: 1rem; /* iOS Safari の自動ズーム防止 */
+    }
+
+    /* ID セレクタで font-size: 0.875rem を持つ中核検索式欄にも自動ズーム防止を効かせる */
+    #formula-editor-input {
+      font-size: 1rem;
+    }
+
+    /* 詳細度の高いフィルタパネル内・保存先セレクトにも iOS 自動ズーム防止を効かせる */
+    .db-filter-panel .form-control-sm,
+    .search-sheet-selector select.form-control {
+      font-size: 1rem;
+    }
+
+    .tab {
+      flex: 1;
+      justify-content: center;
+      padding: 10px 12px;
+      font-size: 0.88rem;
+    }
+
+    .db-reload-label {
+      display: none;
+    }
+
+    .db-reload-btn {
+      padding: 10px 13px;
+    }
+
+    .modal {
+      padding: 10px;
+    }
+
+    .modal-content {
+      max-height: calc(100vh - 20px);
+      max-height: calc(100dvh - 20px);
+      border-radius: var(--radius-md);
+    }
+
+    .modal-header {
+      padding: 14px 16px;
+    }
+
+    .paper-modal-header {
+      padding: 14px 14px 12px;
+    }
+
+    .modal-header h3 {
+      font-size: 1rem;
+    }
+
+    .paper-modal-header h3 {
+      font-size: 1.02rem;
+    }
+
+    .modal-body {
+      padding: 16px;
+    }
+
+    .paper-modal-body {
+      padding: 14px;
+    }
+
+    .paper-detail-links {
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .paper-detail-links .paper-ext-link {
+      width: 100%;
+    }
+
+    .modal-abstract-box {
+      padding: 14px;
+      font-size: 0.9rem;
+      line-height: 1.78;
+    }
+
+    .modal-abstract-section + .modal-abstract-section {
+      margin-top: 12px;
+      padding-top: 10px;
+    }
+
+    .modal-abstract-label {
+      font-size: 0.72rem;
+    }
+
+    .paper-abstract-actions {
+      width: 100%;
+      justify-content: flex-end;
+    }
+
+    .modal-translation-note {
+      width: 100%;
+    }
+
+    /* 確認ボタンは狭い幅でも横に並べる（左がキャンセル、右が承認）。
+     * 長い承認ボタンはボタンの中で折り返し、キャンセルは文字の幅のまま縮めない */
+    .modal-footer {
+      padding: 12px 16px;
+      flex-wrap: nowrap;
+      align-items: stretch;
+    }
+
+    .modal-footer .btn {
+      flex: 1 1 0;
+      padding: 8px 12px;
+      white-space: normal;
+    }
+
+    .modal-footer > .btn:first-child:not(:only-child) {
+      flex: 0 1 auto;
+      min-width: 36%;
+      white-space: nowrap;
+    }
+
+    /* 撤回論文を含む保存確認は 3 つあって横に収まらないので、縦に積む。
+     * 推奨の「除外して保存」が最上段、キャンセルが最下段。横並び用の margin-right: auto は打ち消す */
+    .retracted-save-footer {
+      flex-direction: column-reverse;
+    }
+
+    .retracted-save-cancel {
+      margin-right: 0;
+    }
+
+    .retracted-save-footer .btn,
+    .export-citation-footer .btn {
+      flex: 0 0 auto;
+    }
+
+    .paper-modal-footer {
+      padding: 10px 14px;
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .paper-modal-footer .modal-nav-button {
+      padding: 7px 11px;
+      font-size: 0.8rem;
+      gap: 4px;
+    }
+
+    .paper-modal-footer .modal-paper-counter {
+      font-size: 0.76rem;
+      padding: 3px 9px;
+      white-space: nowrap;
+    }
+
+    /* 日本語・英語問わず横溢れを防ぐ安全な折り返し */
+    .section-header h2,
+    .form-group label,
+    .paper-title,
+    .paper-meta,
+    .paper-abstract,
+    .modal-header h3,
+    p,
+    li {
+      word-break: normal;
+      overflow-wrap: break-word;
+    }
+  }
+
+  @media (max-width: 768px) and (prefers-reduced-motion: reduce) {
+    .main-content {
+      transition: none;
+    }
+  }
+</style>

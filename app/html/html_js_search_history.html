@@ -1,0 +1,438 @@
+<script>
+  // ============================================================
+  // html_js_search_history.html
+  // 責務: 検索履歴モーダル（Search_History の一覧・絞り込み・検索条件と検索式のワンクリック復元・新着差分の確認・
+  //       類似論文などの eLink 探索の再取得）
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  // 検索履歴モーダルに読み込んだ履歴（loadSearchHistory が更新する）
+  let searchHistoryEntries = [];
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    const openSearchHistoryModalButton = document.getElementById(
+      "openSearchHistoryModalButton",
+    );
+
+    // 検索式ワークベンチ要素
+    const formulaSection = document.getElementById("formula-section");
+    const searchFormulaInput = document.getElementById("search-formula");
+
+    // 検索履歴モーダル要素
+    const searchHistoryModal = document.getElementById("searchHistoryModal");
+    const closeSearchHistoryModalBtn = document.getElementById(
+      "closeSearchHistoryModal",
+    );
+    const closeSearchHistoryFooterBtn = document.getElementById(
+      "closeSearchHistoryFooterButton",
+    );
+    const historySearchFilterInput = document.getElementById(
+      "history-search-filter",
+    );
+    const refreshSearchHistoryButton = document.getElementById(
+      "refreshSearchHistoryButton",
+    );
+    const searchHistoryListEl = document.getElementById("search-history-list");
+    const databaseSheetInput = document.getElementById("database-sheet");
+
+    // --- 検索履歴モーダル（ログ表示＆ワンクリック復元） ---
+    function renderSearchHistoryList() {
+      if (!searchHistoryListEl) return;
+      const entries = searchHistoryEntries || [];
+      const query = historySearchFilterInput
+        ? historySearchFilterInput.value.trim().toLowerCase()
+        : "";
+      const filtered = query
+        ? entries.filter(function (entry) {
+            const hay = [
+              entry.searchId,
+              entry.origin,
+              entry.originLabel,
+              entry.keyword,
+              entry.author,
+              entry.databaseSheet,
+              entry.coreFormula,
+              entry.finalFormula,
+              entry.paperType,
+            ]
+              .join(" ")
+              .toLowerCase();
+            return hay.indexOf(query) !== -1;
+          })
+        : entries;
+
+      if (filtered.length === 0) {
+        searchHistoryListEl.innerHTML = `
+          <div class="empty-state empty-state-card">
+            <i class="fas fa-clock-rotate-left" aria-hidden="true"></i>
+            <p>${entries.length === 0 ? "検索履歴がまだありません。論文の取得まで進んだ検索が、Search_History シートに自動で記録されます。" : "絞り込み条件に一致する履歴がありません。"}</p>
+          </div>`;
+        return;
+      }
+
+      searchHistoryListEl.innerHTML = filtered
+        .map(function (entry) {
+          const originMeta = window.getSearchOriginMeta(entry.origin);
+          const isFormulaHistory =
+            originMeta.isFormulaSearch &&
+            Boolean(entry.coreFormula || entry.finalFormula);
+          const displayTitle = originMeta.isFormulaSearch
+            ? entry.keyword || "（キーワード未記録）"
+            : entry.originLabel || originMeta.label;
+          const originBadgeHtml = !originMeta.isFormulaSearch
+            ? `<span class="paper-badge paper-badge--origin"><i class="${originMeta.iconClass}" aria-hidden="true"></i> ${window.escapeHtml(originMeta.badgeLabel)}</span>`
+            : "";
+          const totalStr =
+            typeof entry.totalCount === "number"
+              ? `${entry.totalCount.toLocaleString()}件${originMeta.isFormulaSearch ? "ヒット" : "該当"}`
+              : "件数不明";
+          const fetchedStr =
+            typeof entry.fetchedCount === "number"
+              ? `取得 ${entry.fetchedCount}件`
+              : "";
+          const omittedBadge =
+            typeof entry.omittedCount === "number" && entry.omittedCount > 0
+              ? `<span class="paper-badge paper-badge--concern">未取得 ${entry.omittedCount.toLocaleString()}件</span>`
+              : "";
+          const sortLabel =
+            entry.sort === "pub_date" ? "出版日新しい順" : "関連度順";
+          const deltaBaseDate = isFormulaHistory
+            ? window.resolveDeltaBaseDate(
+                entry.executedAt,
+                window.DELTA_BASE_MARGIN_DAYS,
+              )
+            : null;
+          const deltaOriginBadgeHtml =
+            originMeta.isFormulaSearch && entry.originLabel
+              ? `<span class="paper-badge paper-badge--delta">${window.escapeHtml(entry.originLabel)}</span>`
+              : "";
+          const filterBadges =
+            deltaOriginBadgeHtml +
+            (originMeta.isFormulaSearch
+              ? [
+                  entry.yearRange ? `年: ${entry.yearRange}` : "",
+                  entry.paperType ? `タイプ: ${entry.paperType}` : "",
+                  entry.fullTextFree ? `全文: ${entry.fullTextFree}` : "",
+                  `並び: ${sortLabel}`,
+                  entry.databaseSheet ? `対象DB: ${entry.databaseSheet}` : "",
+                ]
+              : [entry.databaseSheet ? `対象DB: ${entry.databaseSheet}` : ""]
+            )
+              .filter(Boolean)
+              .map(function (b) {
+                return `<span class="paper-badge paper-badge--pubtype">${window.escapeHtml(b)}</span>`;
+              })
+              .join("");
+
+          const savesHtml =
+            Array.isArray(entry.saves) && entry.saves.length > 0
+              ? `<div class="history-card-saves">${entry.saves
+                  .map(function (s) {
+                    return `<div><i class="fas fa-bookmark" aria-hidden="true"></i> ${window.escapeHtml(s.executedAt)} — <strong>${window.escapeHtml(s.databaseSheet)}</strong>: ${s.savedCount}件保存（重複スキップ ${s.duplicateCount}件）</div>`;
+                  })
+                  .join("")}</div>`
+              : "";
+
+          const metaBits = [
+            entry.searchId,
+            entry.executedAt,
+            entry.searchModel
+              ? `${entry.searchModel}${entry.searchEffort ? "/" + entry.searchEffort : ""}`
+              : "",
+            entry.promptVersion ? `prompt:${entry.promptVersion}` : "",
+          ]
+            .filter(Boolean)
+            .join(" ・ ");
+
+          const deltaButtonAttrs = deltaBaseDate
+            ? `title="${window.escapeHtml(deltaBaseDate)} 以降（実行日の前日から。時差による取りこぼし防止）に PubMed へ登録された新着論文の件数を確認"`
+            : 'disabled title="実行日時が記録されていないため新着差分を確認できません"';
+          const formulaActionsHtml = isFormulaHistory
+            ? `<div class="history-card-actions">
+                <button type="button" class="btn btn-outline btn-sm history-restore-btn" data-search-id="${window.escapeHtml(entry.searchId)}">
+                  <i class="fas fa-rotate-left" aria-hidden="true"></i>
+                  条件と検索式を復元
+                </button>
+                <button type="button" class="btn btn-outline btn-sm history-delta-check-btn" data-search-id="${window.escapeHtml(entry.searchId)}" ${deltaButtonAttrs}>
+                  <i class="fas fa-calendar-plus" aria-hidden="true"></i>
+                  この日以降の新着を確認
+                </button>
+                <button type="button" class="btn btn-primary btn-sm history-restore-count-btn" data-search-id="${window.escapeHtml(entry.searchId)}">
+                  <i class="fas fa-calculator" aria-hidden="true"></i>
+                  復元して件数確認
+                </button>
+              </div>`
+            : "";
+          // 関連論文の探索には戻す検索式が無いので、復元の代わりに同じ論文を起点に取り直す
+          const elinkRequest = window.parseElinkHistoryEntry(entry);
+          const seedUrl = elinkRequest
+            ? window.safeUrl(
+                "https://pubmed.ncbi.nlm.nih.gov/" + elinkRequest.pmid + "/",
+              )
+            : "";
+          const elinkActionsHtml = elinkRequest
+            ? `<div class="history-card-actions">
+                <a class="btn btn-text btn-sm" href="${window.escapeHtml(seedUrl)}" target="_blank" rel="noopener noreferrer">
+                  <i class="fas fa-external-link-alt" aria-hidden="true"></i>
+                  起点の論文（PubMed）
+                </a>
+                <button type="button" class="btn btn-outline btn-sm history-refetch-btn" data-search-id="${window.escapeHtml(entry.searchId)}" title="今の PubMed で同じ探索をやり直します（件数や内容は当時と変わることがあります）">
+                  <i class="fas fa-rotate-right" aria-hidden="true"></i>
+                  もう一度取得
+                </button>
+              </div>`
+            : "";
+
+          return `
+            <div class="history-card" data-search-id="${window.escapeHtml(entry.searchId)}">
+              <div class="history-card-header">
+                <div class="history-card-title-row">
+                  ${originBadgeHtml}
+                  <span class="history-card-keyword">${window.escapeHtml(displayTitle)}</span>
+                  <span class="badge badge-primary">${window.escapeHtml(totalStr)}</span>
+                  ${fetchedStr ? `<span class="badge badge-secondary">${window.escapeHtml(fetchedStr)}</span>` : ""}
+                  ${omittedBadge}
+                </div>
+                <div class="history-card-meta">${window.escapeHtml(metaBits)}</div>
+              </div>
+              <div class="history-card-badges">${filterBadges}</div>
+              ${savesHtml}
+              ${formulaActionsHtml}${elinkActionsHtml}
+            </div>`;
+        })
+        .join("");
+    }
+
+    function loadSearchHistory() {
+      if (searchHistoryListEl) {
+        searchHistoryListEl.innerHTML = `
+          <div class="empty-state empty-state-card">
+            <i class="fas fa-spinner fa-spin" aria-hidden="true"></i>
+            <p>検索履歴を読み込み中...</p>
+          </div>`;
+      }
+      window.callServer(
+        "getSearchHistory",
+        { limit: 100 },
+        {
+          operation: "検索履歴の読み込み",
+          lockKey: "getSearchHistory",
+          onSuccess: function (response) {
+            searchHistoryEntries =
+              response && response.data && Array.isArray(response.data.entries)
+                ? response.data.entries
+                : [];
+            renderSearchHistoryList();
+          },
+          onError: function () {
+            if (searchHistoryListEl) {
+              searchHistoryListEl.innerHTML = `
+                <div class="empty-state empty-state-card">
+                  <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+                  <p>検索履歴の読み込みに失敗しました。</p>
+                </div>`;
+            }
+          },
+        },
+      );
+    }
+
+    function restoreHistoryEntry(searchId, opts) {
+      const o =
+        typeof opts === "boolean"
+          ? { runCountAfter: opts, deltaMode: false }
+          : opts || {};
+      const runCountAfter = Boolean(o.runCountAfter);
+      const deltaMode = Boolean(o.deltaMode);
+      const entry = (searchHistoryEntries || []).find(function (e) {
+        return e.searchId === searchId;
+      });
+      if (!entry) return;
+      // 件数確認や論文取得の実行中に復元すると、完了時に実行中の検索式で上書きされ、フォームの条件と食い違う。
+      // モーダルは開いたまま残し、終わってからもう一度押せるようにする
+      if (window.notifyIfExclusiveJobBusy()) return;
+
+      let deltaBaseDate = null;
+      if (deltaMode) {
+        deltaBaseDate = window.resolveDeltaBaseDate(
+          entry.executedAt,
+          window.DELTA_BASE_MARGIN_DAYS,
+        );
+        if (!deltaBaseDate) {
+          window.showToast(
+            "error",
+            "新着差分を設定できません",
+            "この履歴には有効な実行日時が記録されていないため、新着差分を確認できません。",
+          );
+          return;
+        }
+      }
+
+      const rawYear = String(entry.yearRange || "").trim();
+      const yearPreset =
+        rawYear === "全期間" ||
+        rawYear.toLowerCase() === "all" ||
+        rawYear === "式内で直接指定"
+          ? "all"
+          : rawYear
+            ? "custom"
+            : "last_10";
+      const restoredParams = {
+        keyword: entry.keyword || "",
+        author: entry.author || "",
+        yearPreset: yearPreset,
+        yearRange:
+          yearPreset !== "custom"
+            ? ""
+            : deltaMode
+              ? window.resolveDeltaYearRange(rawYear, entry.executedAt)
+              : rawYear,
+        paperType: entry.paperType || "",
+        fullTextFree: entry.fullTextFree || "",
+        sort: entry.sort || "relevance",
+      };
+      window.applySearchParamsToForm(restoredParams, entry.databaseSheet);
+      if (deltaMode) {
+        window.setSearchDeltaState(
+          { entrezDateFrom: deltaBaseDate, baseSearchId: entry.searchId },
+          { skipStaleSync: true },
+        );
+      } else {
+        window.setSearchDeltaState(null, { skipStaleSync: true });
+      }
+      window.applyFormulaWorkbenchState(
+        {
+          coreFormula: entry.coreFormula || entry.finalFormula || "",
+          finalFormula: entry.finalFormula || "",
+          queryTranslation: entry.queryTranslation || "",
+          searchModel: entry.searchModel || "",
+          searchEffort: entry.searchEffort || "",
+          totalCount:
+            typeof entry.totalCount === "number" ? entry.totalCount : 0,
+          omittedCount:
+            typeof entry.omittedCount === "number" ? entry.omittedCount : 0,
+          sort: entry.sort || "relevance",
+          dateFilterSkipped: rawYear === "式内で直接指定",
+          appliedFilters: [
+            rawYear ? `発行年: ${rawYear}` : "発行年: 過去10年",
+            entry.paperType ? `論文タイプ: ${entry.paperType}` : "",
+            entry.fullTextFree ? `全文: ${entry.fullTextFree}` : "",
+          ].filter(Boolean),
+        },
+        true,
+        { isHistorical: true },
+      );
+
+      if (searchHistoryModal) searchHistoryModal.classList.remove("show");
+      window.showToast(
+        "success",
+        deltaMode ? "新着差分を設定しました" : "履歴を復元しました",
+        deltaMode
+          ? `${deltaBaseDate} 以降の新着論文の件数を確認します（基準: ${entry.searchId}）。`
+          : `検索条件と中核検索式を復元しました（${entry.searchId}）。`,
+      );
+      if (formulaSection) {
+        formulaSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      if (runCountAfter && searchFormulaInput && searchFormulaInput.value.trim()) {
+        window.requestFormulaCount();
+      }
+    }
+
+    /**
+     * 類似論文などの eLink 探索の履歴から、同じ探索をやり直す（今の検索結果があれば上書きの確認が出る）
+     * 当時の結果を戻すのではなく、今の PubMed で探し直す。履歴には新しい 1 件として残る
+     * @param {string} searchId
+     */
+    function refetchHistoryEntry(searchId) {
+      const entry = (searchHistoryEntries || []).find(function (e) {
+        return e.searchId === searchId;
+      });
+      const request = window.parseElinkHistoryEntry(entry);
+      if (!request) return;
+
+      // 保存先は選択中のシートを優先し、未選択なら当時のシートを使う。
+      // 当時のシートが改名・削除されていると探索ごと失敗するので、今も選べるときだけ渡す
+      let targetDb = databaseSheetInput ? databaseSheetInput.value.trim() : "";
+      if (!targetDb && databaseSheetInput && entry.databaseSheet) {
+        const exists = Array.from(databaseSheetInput.options).some(
+          function (opt) {
+            return opt.value === entry.databaseSheet;
+          },
+        );
+        if (exists) targetDb = entry.databaseSheet;
+      }
+
+      // 上書きの確認でキャンセルしたら履歴の一覧へ戻れるよう、開始するまで閉じない
+      window.startElinkSearch(request.pmid, request.mode, targetDb, function () {
+        if (searchHistoryModal) searchHistoryModal.classList.remove("show");
+      });
+    }
+
+    if (openSearchHistoryModalButton && searchHistoryModal) {
+      openSearchHistoryModalButton.addEventListener("click", function () {
+        searchHistoryModal.classList.add("show");
+        loadSearchHistory();
+      });
+    }
+    if (closeSearchHistoryModalBtn && searchHistoryModal) {
+      closeSearchHistoryModalBtn.addEventListener("click", function () {
+        searchHistoryModal.classList.remove("show");
+      });
+    }
+    if (closeSearchHistoryFooterBtn && searchHistoryModal) {
+      closeSearchHistoryFooterBtn.addEventListener("click", function () {
+        searchHistoryModal.classList.remove("show");
+      });
+    }
+    if (refreshSearchHistoryButton) {
+      refreshSearchHistoryButton.addEventListener("click", loadSearchHistory);
+    }
+    if (historySearchFilterInput) {
+      historySearchFilterInput.addEventListener("input", renderSearchHistoryList);
+    }
+    if (searchHistoryListEl) {
+      searchHistoryListEl.addEventListener("click", function (event) {
+        const restoreBtn = event.target.closest(".history-restore-btn");
+        if (restoreBtn) {
+          restoreHistoryEntry(restoreBtn.getAttribute("data-search-id"), {
+            runCountAfter: false,
+            deltaMode: false,
+          });
+          return;
+        }
+        const deltaBtn = event.target.closest(".history-delta-check-btn");
+        if (deltaBtn && !deltaBtn.disabled) {
+          restoreHistoryEntry(deltaBtn.getAttribute("data-search-id"), {
+            runCountAfter: true,
+            deltaMode: true,
+          });
+          return;
+        }
+        const restoreCountBtn = event.target.closest(
+          ".history-restore-count-btn",
+        );
+        if (restoreCountBtn) {
+          restoreHistoryEntry(restoreCountBtn.getAttribute("data-search-id"), {
+            runCountAfter: true,
+            deltaMode: false,
+          });
+          return;
+        }
+        const refetchBtn = event.target.closest(".history-refetch-btn");
+        if (refetchBtn) {
+          refetchHistoryEntry(refetchBtn.getAttribute("data-search-id"));
+        }
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

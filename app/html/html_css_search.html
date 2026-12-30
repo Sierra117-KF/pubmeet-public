@@ -1,0 +1,980 @@
+<style>
+  /* html_css_search: 検索ワークベンチ — チャット AI の検索式の取り込み・検索式の対話調整・上限超過警告・PubMed 警告・手動選択・検索履歴・eLink・新着差分
+   * html_index.html の <head> で base → components → modals → pages → database → search → responsive の順に読み込む。
+   * スマホ・タブレット向けの @media は html_css_responsive.html に集約している。
+   * 同じ詳細度のルールは後に読み込んだ方が勝つ。ファイルの読み込み順と、ファイル内の並び順を入れ替えない。 */
+
+  /* ============================================================
+   * 検索式対話調整・上限超過警告・手動選択・検索履歴
+   * ============================================================ */
+  /* flex にすると本文中の <code> の前後で文章が別々の列に割れるため、
+     本文は通常の段落として折り返し、アイコンだけを左の余白に置く（ぶら下げインデント） */
+  .form-field-note {
+    position: relative;
+    margin: 6px 0 0;
+    padding-left: calc(1.25em + 6px);
+    font-size: 0.78rem;
+    line-height: 1.5;
+    color: var(--dark-text-muted);
+  }
+
+  .form-field-note i {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1.25em;
+    line-height: inherit;
+    text-align: center;
+  }
+
+  .form-field-note code,
+  .db-filter-footnote code {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background-color: var(--dark-surface-elevated);
+    border: 1px solid var(--dark-border-subtle);
+    color: var(--dark-text);
+  }
+
+  .settings-model-note {
+    margin-bottom: 14px;
+  }
+
+  /* 保存先データベースシート選択＋新規シート作成ボタン */
+  .search-sheet-selector {
+    flex: 1 1 280px;
+    min-width: 0;
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .search-sheet-selector select.form-control {
+    flex: 1 1 200px;
+    min-width: 0;
+    min-height: 38px;
+    padding: 6px 10px;
+    font-size: 0.88rem;
+  }
+
+  .search-sheet-create-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .year-filter-group {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+  }
+
+  .year-filter-group select {
+    flex: 1 1 160px;
+    min-width: 0;
+  }
+
+  .year-filter-group input {
+    flex: 1.2 1 180px;
+    min-width: 0;
+  }
+
+  /* 検索フォームのアクションバー（主ボタン左詰め・副ボタン小さめ右詰め） */
+  .search-form-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end; /* 副ボタンは見出しではなく、主ボタンの行の下端にそろえる */
+    justify-content: space-between;
+    gap: 14px;
+  }
+
+  .search-form-primary-label {
+    display: block;
+    margin-bottom: 8px;
+    font-size: 0.84rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    color: var(--dark-text);
+  }
+
+  .search-form-primary-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  /* 青い面で周りと同じ色にならないよう白くする。「チャットAIで作成」は検索式を作る主な操作の 1 つなので、淡い青のまま残す */
+  .search-form-secondary-actions {
+    --btn-tonal-bg: var(--dark-surface);
+    --btn-tonal-border: var(--btn-white-border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  /* チャット AI の回答・自作の検索式の取り込みパネル（is-folded のときは 1 行だけ出す） */
+  .chat-formula-section {
+    --btn-tonal-bg: var(--dark-surface);
+    --btn-tonal-border: var(--btn-white-border);
+  }
+
+  .chat-formula-header {
+    flex-wrap: nowrap;
+  }
+
+  /* × の押す場所の大きさを保ったまま、見出しの帯が高くならないようにする */
+  .chat-formula-header .close-modal {
+    margin: -6px -8px -6px 0;
+  }
+
+  .chat-formula-folded {
+    display: none;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+  }
+
+  .chat-formula-section.is-folded {
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+
+  .chat-formula-section.is-folded .chat-formula-folded {
+    display: flex;
+  }
+
+  .chat-formula-section.is-folded .chat-formula-main {
+    display: none;
+  }
+
+  .chat-formula-folded-text {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--secondary-dark);
+  }
+
+  /* 手順の番号は縦の線でつなぎ、貼り付け欄まで目で追えるようにする */
+  .chat-formula-steps {
+    list-style: none;
+    counter-reset: chat-formula-step;
+  }
+
+  .chat-formula-step {
+    position: relative;
+    padding: 0 0 16px 38px;
+    counter-increment: chat-formula-step;
+  }
+
+  .chat-formula-step:last-child {
+    padding-bottom: 0;
+  }
+
+  .chat-formula-step::before {
+    content: counter(chat-formula-step);
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-full);
+    background-color: var(--zone-band);
+    color: var(--zone-ink);
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    font-weight: 700;
+    line-height: 26px;
+    text-align: center;
+  }
+
+  .chat-formula-step:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 12px;
+    top: 30px;
+    bottom: 4px;
+    width: 2px;
+    background-color: var(--zone-band);
+  }
+
+  .chat-formula-step-title {
+    font-size: 0.88rem;
+    font-weight: 600;
+    line-height: 26px;
+    color: var(--dark-text);
+  }
+
+  /* 開くチャット AI の選択。おすすめの Gemini だけを主ボタンにし、ほかは小さい通常のボタンにする */
+  .chat-formula-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .chat-formula-links .btn i {
+    font-size: 0.7rem;
+  }
+
+  .chat-formula-links .btn-outline i {
+    color: var(--dark-text-muted);
+  }
+
+  .chat-formula-links-note {
+    margin-top: 6px;
+    font-size: 0.8rem;
+    line-height: 1.55;
+    color: var(--dark-text-secondary);
+  }
+
+  .chat-formula-text {
+    display: block;
+    margin-top: 6px;
+    font-family: var(--font-mono);
+    font-size: 0.875rem;
+    background-color: var(--code-bg);
+  }
+
+  /* role="status" の要素は読み上げのため常に表示し、文が入るまでは高さを持たせない */
+  .chat-formula-status {
+    font-size: 0.83rem;
+    font-weight: 600;
+    line-height: 1.55;
+  }
+
+  .chat-formula-status:not(:empty) {
+    margin-top: 8px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background-color: var(--primary-ghost);
+    color: var(--primary-dark);
+  }
+
+  .chat-formula-status.is-confirm:not(:empty) {
+    background-color: var(--warning-ghost);
+    color: var(--warning-dark);
+  }
+
+  .chat-formula-status.is-error:not(:empty) {
+    background-color: var(--accent-ghost);
+    color: var(--accent-dark);
+  }
+
+  .chat-formula-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  #toggleChatFormulaManualButton i {
+    font-size: 0.75rem;
+    transition: transform 0.18s ease;
+  }
+
+  #toggleChatFormulaManualButton[aria-expanded="true"] i {
+    transform: rotate(180deg);
+  }
+
+  .chat-formula-manual {
+    margin-top: 12px;
+  }
+
+  .chat-formula-footer {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px 14px;
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid var(--dark-border-subtle);
+  }
+
+  .chat-formula-prompt summary {
+    width: fit-content;
+    padding: 6px 2px;
+    border-radius: var(--radius-sm);
+    font-size: 0.825rem;
+    font-weight: 600;
+    color: var(--primary-dark);
+    cursor: pointer;
+  }
+
+  .chat-formula-prompt[open] {
+    flex: 1 1 100%;
+  }
+
+  /* 検索式プレビュー サマリー */
+  .formula-preview-summary {
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    border-radius: var(--radius-md);
+    background-color: var(--dark-surface);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .formula-summary-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+  }
+
+  /* 件数はボタンに見えないよう、塗りのピルではなく大きめの文字で見せる */
+  .formula-hit-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--zone-ink);
+    font-size: 1.1rem;
+    font-weight: 700;
+  }
+
+  .formula-hit-badge.is-zero {
+    color: var(--dark-text-secondary);
+  }
+
+  .formula-hit-badge.is-over-limit {
+    color: var(--warning-dark);
+  }
+
+  .formula-applied-filters {
+    font-size: 0.82rem;
+    color: var(--dark-text-secondary);
+    line-height: 1.5;
+  }
+
+  .formula-manual-date-note {
+    margin: 8px 0 0;
+    font-size: 0.8rem;
+    color: var(--primary-dark);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* 件数確認後に条件・検索式を変更したときの「変更前」注意表示 */
+  .formula-preview-summary.is-stale {
+    background-color: var(--warning-ghost);
+  }
+
+  .formula-preview-summary.is-stale .formula-hit-badge {
+    opacity: 0.75;
+  }
+
+  .formula-stale-notice {
+    margin: 8px 0 0;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background-color: var(--dark-surface);
+    color: var(--warning-dark);
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1.5;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+  }
+
+  /* 狭い画面では、文の幅を保ったままボタンを次の行へ折り返す */
+  #formula-stale-notice-text {
+    flex: 1 1 0;
+    min-width: 180px;
+  }
+
+  .omitted-warning-banner.is-stale {
+    opacity: 0.72;
+  }
+
+  /* 青い主ボタン（.btn-primary）にも付くので、枠・影・ホバーの浮き上がりも打ち消す */
+  .btn.is-attention {
+    border-color: transparent;
+    box-shadow: none;
+    color: var(--warning-dark);
+    background-color: var(--warning-ghost);
+    font-weight: 700;
+  }
+
+  .btn.is-attention:hover {
+    background-color: var(--warning-soft);
+    transform: none;
+  }
+
+  /* 自動修正の通知バナー */
+  .formula-autofix-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 11px 14px;
+    margin-bottom: 14px;
+    border-radius: var(--radius-md);
+    background-color: var(--secondary-ghost);
+    color: var(--secondary-dark);
+  }
+
+  .formula-autofix-banner > i {
+    font-size: 1.05rem;
+    margin-top: 2px;
+    flex-shrink: 0;
+    color: var(--secondary);
+  }
+
+  .formula-autofix-body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .formula-autofix-title {
+    display: block;
+    font-size: 0.86rem;
+    font-weight: 700;
+    margin-bottom: 2px;
+  }
+
+  .formula-autofix-text {
+    margin: 0;
+    font-size: 0.82rem;
+    line-height: 1.55;
+    color: var(--dark-text);
+  }
+
+  /* 淡い緑の面では通常ボタンの淡い色が濁って見えるので、白い塗りにする（.status-cancel-btn と同じ） */
+  .formula-autofix-revert-btn {
+    flex-shrink: 0;
+    align-self: center;
+    background-color: var(--dark-surface);
+    border-color: var(--btn-white-border);
+  }
+
+  /* 上限超過時の常時警告バナー */
+  .omitted-warning-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    border-radius: var(--radius-md);
+    background-color: var(--warning-ghost);
+    color: var(--warning-dark);
+  }
+
+  .omitted-warning-banner > i {
+    font-size: 1.1rem;
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+
+  .omitted-warning-body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .omitted-warning-title {
+    display: block;
+    font-size: 0.88rem;
+    font-weight: 700;
+    margin-bottom: 2px;
+  }
+
+  .omitted-warning-text {
+    margin: 0;
+    font-size: 0.83rem;
+    line-height: 1.55;
+    color: var(--dark-text);
+  }
+
+  .omitted-narrow-btn {
+    flex-shrink: 0;
+    align-self: center;
+  }
+
+  /* PubMed 警告ボックス */
+  .pubmed-warning-box {
+    padding: 10px 14px;
+    margin-bottom: 14px;
+    border-radius: var(--radius-md);
+    background-color: var(--accent-ghost);
+    color: var(--accent-dark);
+  }
+
+  .pubmed-warning-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.84rem;
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+
+  .pubmed-warning-list {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 0.8rem;
+    line-height: 1.55;
+  }
+
+  /* チャット AI に渡す修正用の指示文のコピー（警告より目立たせないよう、枠と背景を付けない） */
+  .formula-chat-refine {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+    margin-bottom: 14px;
+  }
+
+  .formula-chat-refine-text {
+    flex: 1 1 280px;
+    font-size: 0.8rem;
+    line-height: 1.55;
+    color: var(--dark-text-secondary);
+  }
+
+  /* 中核検索式ラベル行＋コピーアイコンボタン */
+  .formula-editor-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+
+  .formula-editor-label-row label {
+    margin-bottom: 0;
+    min-width: 0;
+  }
+
+  .formula-copy-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-sm);
+    background-color: transparent;
+    color: var(--dark-text-secondary);
+    font-size: 0.85rem;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background-color 0.15s ease,
+      color 0.15s ease;
+  }
+
+  .formula-copy-icon-btn:hover {
+    background-color: var(--primary-ghost);
+    color: var(--primary-dark);
+  }
+
+  /* アイコンだけのボタンなので、コピー完了もチェックの印だけで示す */
+  .formula-copy-icon-btn .copy-feedback span {
+    display: none;
+  }
+
+  .formula-copy-icon-btn:active {
+    background-color: var(--primary-soft);
+  }
+
+  .formula-action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+  }
+
+  .formula-action-left,
+  .formula-action-right {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .formula-refine-custom {
+    display: flex;
+    gap: 8px;
+    margin-top: 10px;
+    align-items: stretch;
+  }
+
+  .formula-refine-custom input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* 検索結果 手動選択＆保存ツールバー（上段: 選択・翻訳 / 下段: 保存先シート・保存実行） */
+  .search-selection-toolbar {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding-top: 10px;
+  }
+
+  .search-selection-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* 保存先と保存ボタンの面（緑 = データベース。DB ページのシート選択と同じ色） */
+  .search-save-bar {
+    --btn-tonal-bg: var(--dark-surface);
+    --btn-tonal-border: var(--btn-white-border);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin: 0 calc(-1 * var(--section-pad-x));
+    padding: 12px var(--section-pad-x);
+    background-color: var(--zone-wash);
+  }
+
+  .search-save-sheet-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--zone-ink);
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+
+  .search-save-action {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+    margin-left: auto;
+  }
+
+  /* 詳細モーダルの最上行に置く保存選択のチェック（未選択は通常の文字色、選択中は青） */
+  .modal-select-toggle {
+    display: flex; /* 表示・非表示は JS が style で切り替える */
+    align-items: center;
+    gap: 7px;
+    width: fit-content;
+    min-height: 34px; /* 右の × ボタンと高さをそろえる */
+    margin-bottom: 2px;
+    color: var(--dark-text-secondary);
+    font-size: 0.84rem;
+    font-weight: 700;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .modal-select-toggle.is-selected {
+    color: var(--primary-dark);
+  }
+
+  .modal-select-toggle input {
+    width: 17px;
+    height: 17px;
+    accent-color: var(--primary);
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  /* 撤回論文含む保存確認モーダル
+   * 3 つのボタンを 1 行に収めるため、モーダルは .modal-content-md の幅にする。
+   * 「何もしない」キャンセルを左へ離し、2 つの保存操作を右にまとめる（右端が推奨の「除外して保存」）。
+   * スマホ（html_css_responsive の 480px）では縦に積み、保存を上・キャンセルを最下段にする。 */
+  .retracted-save-footer .btn {
+    white-space: nowrap;
+  }
+
+  .retracted-save-cancel {
+    margin-right: auto;
+  }
+
+  /* 検索履歴モーダル（幅の .modal-content-lg は html_css_modals.html で定義） */
+  .search-history-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* 入力欄の下に置くための上余白は、先頭の説明文では要らない */
+  .search-history-modal-body > .modal-field-hint {
+    margin-top: 0;
+  }
+
+  .search-history-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* 論文一覧と同じく、カードではなく区切り線で並べる */
+  .search-history-list {
+    display: flex;
+    flex-direction: column;
+    max-height: 58vh;
+    overflow-y: auto;
+    padding-right: 4px;
+    border-top: 1px solid var(--dark-border);
+  }
+
+  /* 履歴が無いとき（空状態・読み込み中の案内）は、論文一覧と同じく線を出さない */
+  .search-history-list:has(> .empty-state) {
+    border-top: none;
+  }
+
+  .history-card {
+    border-bottom: 1px solid var(--dark-border);
+    background-color: var(--dark-surface);
+    padding: 16px 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .history-card-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+  }
+
+  .history-card-title-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .history-card-keyword {
+    font-weight: 700;
+    font-size: 0.94rem;
+    color: var(--dark-text);
+  }
+
+  .history-card-meta {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--dark-text-muted);
+  }
+
+  .history-card-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+  }
+
+  .history-card-saves {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.78rem;
+    color: var(--secondary-dark);
+  }
+
+  .history-card-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  /* ============================================================
+   * eLink 芋づる式探索
+   * ============================================================ */
+  /* 既存モーダルの上から重ねて表示する確認モーダル（通常モーダル1000より前面・トースト1050より背面） */
+  .modal-elevated {
+    z-index: 1020;
+  }
+
+  .modal-title-icon--warning {
+    color: var(--warning-dark);
+  }
+
+  /* 検索結果プレビュー：由来インフォバナー（eLink探索・新着差分検索） */
+  .results-origin-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 11px 14px;
+    margin-bottom: 12px;
+    border-radius: var(--radius-md);
+    background-color: var(--primary-ghost);
+  }
+
+  .results-origin-banner-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .paper-badge--origin {
+    background-color: var(--primary);
+    color: var(--text-on-primary);
+  }
+
+  .results-origin-label {
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--dark-text);
+    font-family: var(--font-mono);
+  }
+
+  .results-origin-missing {
+    margin: 0;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background-color: var(--warning-ghost);
+    color: var(--warning-dark);
+    font-size: 0.78rem;
+    font-family: var(--font-mono);
+    line-height: 1.5;
+    word-break: break-word;
+  }
+
+  .results-origin-disclaimer {
+    margin: 0;
+    font-size: 0.78rem;
+    line-height: 1.5;
+    color: var(--dark-text-secondary);
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .results-origin-disclaimer i {
+    margin-top: 2px;
+    flex-shrink: 0;
+    color: var(--primary-dark);
+  }
+
+  /* 詳細モーダル：芋づる式探索（PubMed eLink）セクション */
+  .paper-detail-elink-section {
+    padding-top: 16px;
+    border-top: 1px solid var(--dark-border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .paper-elink-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .modal-elink-btn {
+    flex: 1 1 160px;
+    justify-content: center;
+  }
+
+  .paper-elink-disclaimer {
+    margin: 0;
+    font-size: 0.76rem;
+    line-height: 1.5;
+    color: var(--dark-text-muted);
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .paper-elink-disclaimer i {
+    margin-top: 2px;
+    flex-shrink: 0;
+  }
+
+  /* ============================================================
+   * 検索履歴からの「この日以降の新着を確認」（新着差分チップ・バッジ）
+   * ============================================================ */
+  .formula-delta-chip-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 9px 12px;
+    margin-bottom: 12px;
+    border-radius: var(--radius-md);
+    background-color: var(--secondary-ghost);
+  }
+
+  .formula-delta-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 8px 4px 11px;
+    border-radius: var(--radius-full);
+    background-color: var(--secondary);
+    color: var(--text-on-primary);
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1.4;
+    max-width: 100%;
+  }
+
+  .formula-delta-chip > i {
+    flex-shrink: 0;
+  }
+
+  .formula-delta-chip > span {
+    word-break: break-word;
+  }
+
+  .formula-delta-chip-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    margin-left: 2px;
+    border: none;
+    border-radius: var(--radius-full);
+    background-color: rgba(255, 255, 255, 0.2);
+    color: var(--text-on-primary);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background-color 0.15s ease;
+  }
+
+  .formula-delta-chip-close:hover {
+    background-color: rgba(255, 255, 255, 0.35);
+  }
+
+  .formula-delta-chip-hint {
+    font-size: 0.78rem;
+    color: var(--secondary-dark);
+    line-height: 1.5;
+  }
+
+  .formula-delta-chip-hint code {
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    padding: 1px 4px;
+    border-radius: var(--radius-sm);
+    background-color: var(--dark-surface);
+    border: 1px solid var(--secondary-border);
+    color: var(--secondary-dark);
+  }
+
+  .paper-badge--delta {
+    background-color: var(--secondary-ghost);
+    color: var(--secondary-dark);
+    font-weight: 600;
+  }
+</style>

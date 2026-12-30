@@ -1,0 +1,487 @@
+<style>
+  /* html_css_pages: ページ本体 — 検索フォームの行・論文カード一覧（検索結果と DB 一覧で共通）・DB 一覧ツールバー・設定ページ・バージョン情報ページ・ページ切り替え
+   * html_index.html の <head> で base → components → modals → pages → database → search → responsive の順に読み込む。
+   * 同じ詳細度のルールは後に読み込んだ方が勝つ。ファイルの読み込み順と、ファイル内の並び順を入れ替えない。 */
+
+  /* ============================================================
+   * ページコンテンツ固有スタイル
+   * ============================================================ */
+  #pubmed-search-form .keyword-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  #pubmed-search-form .keyword-field {
+    flex: 1;
+  }
+
+  /* 検索結果プレビュー */
+  .results-header-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+  }
+
+  /* チェック式の絞り込み（押して実行するボタンと見分けられるよう、ボタンの形にしない） */
+  .pmc-filter-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 4px;
+    color: var(--dark-text);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    user-select: none;
+    transition: color 0.15s ease;
+  }
+
+  .pmc-filter-toggle:hover,
+  .pmc-filter-toggle.is-active {
+    color: var(--primary-dark);
+  }
+
+  .pmc-filter-toggle input[type="checkbox"] {
+    width: 18px;
+    height: 18px;
+    accent-color: var(--primary);
+    cursor: pointer;
+  }
+
+  .pmc-filter-toggle.is-disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .pmc-filter-toggle.is-disabled:hover {
+    color: var(--dark-text);
+  }
+
+  .pmc-filter-toggle input[type="checkbox"]:disabled {
+    cursor: not-allowed;
+  }
+
+  .results-filter-note {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 12px 0;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background-color: var(--primary-ghost);
+    color: var(--primary-dark);
+    font-size: 0.82rem;
+    font-weight: 500;
+  }
+
+  /* 論文一覧（枠の中に枠を重ねないよう、論文はカードではなく区切り線で並べる） */
+  .results-preview {
+    max-height: 560px;
+    overflow-y: auto;
+    border-top: 1px solid var(--dark-border);
+    display: flex;
+    flex-direction: column;
+    scrollbar-width: thin;
+    scrollbar-color: var(--dark-border) transparent;
+  }
+
+  /* 論文が無いとき（空状態の案内）は、すぐ上の区切り線と二重になるので線を出さない */
+  .results-preview:has(> .empty-state) {
+    border-top: none;
+  }
+
+  .results-preview::-webkit-scrollbar {
+    width: 6px;
+  }
+
+  .results-preview::-webkit-scrollbar-thumb {
+    background-color: var(--dark-border);
+    border-radius: 3px;
+  }
+
+  .paper-item {
+    background-color: var(--dark-surface);
+    padding: 18px 12px;
+    border-bottom: 1px solid var(--dark-border);
+    transition: background-color 0.18s ease;
+    animation: paperFadeIn 0.25s ease both;
+  }
+
+  .paper-item:hover {
+    background-color: var(--dark-surface-light);
+  }
+
+  .paper-item-header {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+
+  .paper-number {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 24px;
+    color: var(--dark-text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    font-weight: 700;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+
+  .paper-title {
+    font-weight: 600;
+    font-size: 0.98rem;
+    line-height: 1.5;
+    color: var(--dark-text);
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+
+  .paper-meta {
+    font-size: 0.84rem;
+    color: var(--dark-text-secondary);
+    margin-bottom: 10px;
+    line-height: 1.5;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    overflow-wrap: break-word;
+  }
+
+  .paper-meta-item {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+    overflow-wrap: break-word;
+  }
+
+  .paper-meta-item i {
+    color: var(--dark-text-muted);
+    font-size: 0.76rem;
+    flex-shrink: 0;
+  }
+
+  .paper-meta-keyword {
+    background-color: var(--tag-bg);
+    color: var(--dark-text-secondary);
+    padding: 1px 9px;
+    border-radius: var(--radius-xs);
+    font-size: 0.78rem;
+    font-weight: 500;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .paper-meta-keyword i {
+    color: var(--primary);
+    font-size: 0.7rem;
+  }
+
+  .paper-abstract {
+    font-size: 0.89rem;
+    line-height: 1.65;
+    overflow: hidden;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    line-clamp: 3;
+    color: var(--dark-text-secondary);
+    margin-bottom: 12px;
+    overflow-wrap: break-word;
+  }
+
+  .paper-abstract.is-empty {
+    color: var(--dark-text-muted);
+    font-style: italic;
+  }
+
+  .paper-item-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* データベース管理の論文一覧ツールバー＆リスト */
+  .db-papers-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    padding: 12px 0 10px;
+  }
+
+  .db-papers-toolbar-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: var(--dark-text);
+    min-width: 0;
+  }
+
+  .db-papers-toolbar-title i {
+    color: var(--secondary);
+    font-size: 0.84rem;
+    flex-shrink: 0;
+  }
+
+  .db-papers-shown-text {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--dark-text-muted);
+    padding-left: 4px;
+  }
+
+  .db-papers-list {
+    max-height: 700px;
+  }
+
+  .db-empty-create-btn {
+    margin-top: 4px;
+  }
+
+  /* 論文ごとに繰り返すボタンなので、補助の操作（.btn-text と同じ見た目）にする */
+  .expand-btn {
+    min-height: 34px;
+    padding: 6px 8px;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--primary);
+    background-color: transparent;
+    border-color: transparent;
+  }
+
+  .expand-btn:hover {
+    color: var(--primary-dark);
+    background-color: var(--btn-tonal-bg);
+  }
+
+  /* 設定ページ */
+  .settings-section {
+    padding-bottom: 20px;
+    border-bottom: 1px solid var(--dark-border-subtle);
+    margin-bottom: 20px;
+  }
+
+  .settings-section:last-child {
+    padding-bottom: 0;
+    border-bottom: none;
+    margin-bottom: 0;
+  }
+
+  .settings-section h3 {
+    margin-bottom: 16px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--dark-text);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .settings-section h3 i {
+    color: var(--primary);
+    font-size: 0.95rem;
+  }
+
+  /* バージョン情報ページ */
+  .version-current-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 12px;
+    margin-bottom: 12px;
+  }
+
+  .version-current-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    font-size: 1.15rem;
+    color: var(--dark-text);
+  }
+
+  .version-current-line strong {
+    font-family: var(--font-mono);
+  }
+
+  .version-status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border-radius: var(--radius-xs);
+    font-size: 0.74rem;
+    font-weight: 700;
+  }
+
+  .version-status-chip.is-latest {
+    background-color: var(--secondary-ghost);
+    color: var(--secondary-dark);
+  }
+
+  .version-status-chip[hidden] {
+    display: none;
+  }
+
+  /* 新しいバージョンの案内（ここだけは箱のまま、左の太線で目立たせる） */
+  .app-update-notice {
+    padding: 16px;
+    border-bottom: none;
+    border-left: 4px solid var(--primary);
+    border-radius: var(--radius-sm);
+    background-color: var(--primary-ghost);
+  }
+
+  .app-update-notice[hidden] {
+    display: none;
+  }
+
+  .app-update-notice h3 {
+    flex-wrap: wrap;
+    color: var(--primary-dark);
+  }
+
+  .app-update-subhead {
+    margin: 4px 0 6px;
+    font-size: 0.85rem;
+    font-weight: 700;
+    color: var(--dark-text);
+  }
+
+  .app-update-notice-date {
+    font-size: 0.82rem;
+    font-weight: 400;
+    color: var(--dark-text-muted);
+  }
+
+  .app-update-notes,
+  .app-update-steps {
+    margin: 0 0 10px 1.4em;
+    font-size: 0.9rem;
+    line-height: 1.65;
+    color: var(--dark-text-secondary);
+  }
+
+  .app-update-notes:empty {
+    display: none;
+  }
+
+  .app-update-notice .form-text-description {
+    margin-bottom: 10px;
+  }
+
+  .app-update-notice .form-text-description:last-child {
+    margin-bottom: 0;
+  }
+
+  .app-update-notice .btn {
+    margin-top: 4px;
+  }
+
+  .app-update-notice .btn[hidden] {
+    display: none;
+  }
+
+  .settings-section .form-group .form-text-description {
+    margin-top: 6px;
+    font-size: 0.84rem;
+    color: var(--dark-text-muted);
+  }
+
+  /* API キー入力欄の下の、取得ページへの外部リンク */
+  .settings-section .form-group .api-key-get-link a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--primary);
+    font-weight: 500;
+    text-decoration: none;
+  }
+
+  .settings-section .form-group .api-key-get-link a:hover,
+  .settings-section .form-group .api-key-get-link a:focus-visible {
+    text-decoration: underline;
+  }
+
+  .settings-section .form-group .api-key-get-link i {
+    font-size: 0.75em;
+  }
+
+  .api-key-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+
+  .api-key-label-row label {
+    margin-bottom: 0;
+  }
+
+  .api-key-label-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .api-key-label-actions .btn[hidden] {
+    display: none;
+  }
+
+  .api-key-status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 9px;
+    border-radius: var(--radius-xs);
+    font-size: 0.74rem;
+    font-weight: 700;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .api-key-status-badge.is-configured {
+    background-color: var(--secondary-ghost);
+    color: var(--secondary-dark);
+  }
+
+  .api-key-status-badge.is-unknown,
+  .api-key-status-badge.is-optional {
+    background-color: var(--tag-bg);
+    color: var(--dark-text-muted);
+  }
+
+  .api-key-status-badge.is-error {
+    background-color: var(--accent-ghost);
+    color: var(--accent-dark);
+  }
+
+  /* ============================================================
+   * ページコンテンツの表示/非表示切り替え
+   * ============================================================ */
+  .page {
+    display: none;
+  }
+
+  .page.active {
+    display: block;
+    animation: pageEnter 0.32s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+</style>

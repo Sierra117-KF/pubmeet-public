@@ -1,0 +1,1899 @@
+<script>
+  // ============================================================
+  // html_js_search_results.html
+  // 責務: 検索結果プレビュー（50件ずつの段階描画・絞り込み/ソート・手動選択・保存済み PMID の照合）、取得結果の反映
+  //       （確定した検索結果・eLink の結果・一時保管シートの読み込み）、検索結果のアブストラクト一括翻訳、
+  //       DB への保存（撤回論文の確認）
+  //
+  // - 検索結果の状態（appState.currentSearchResults / selectedPaperNos）を書き換えるのはこのファイルだけ。
+  //   由来・検索条件・絞り込み・保存済み照合の状態は、このファイルの中だけで使う
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // --- このファイルの中だけで使う状態 ---
+  // 表示中の検索結果の由来（"search" / eLink の各モード）と由来ラベル（currentSearchId は appState に置く）
+  let currentSearchOrigin = "search";
+  let currentSearchOriginLabel = "";
+  // 検索を実行した時点の検索条件（keyword / author / paperType / fullTextFree / yearPreset / yearRange / sort）。
+  // 保存時の Search Word 列はフォームの現在値ではなくこの値を使う（検索後にフォームを書き換えても食い違わないように）
+  let lastSearchParams = null;
+  // 検索結果プレビューの絞り込み・並べ替え条件と、絞り込み後に表示している添字（0 始まり・ソート済み）
+  let searchFilterState = {
+    query: "",
+    pubType: "",
+    retractionFilter: "",
+    pmcOnly: false,
+    unsavedOnly: false,
+    selectedOnly: false,
+    sortBy: "no_asc",
+  };
+  // searchFilteredIndices は常に一致した全件を持つ（段階描画で切り詰めない。モーダルの前後移動・保存件数の集計が使うため）
+  let searchFilteredIndices = [];
+  // 検索結果プレビューの段階描画（DB 画面と同じ 50 件単位）。searchRenderLimit は描画する予定の件数、
+  // searchRenderedCount は実際に描画した件数（searchFilteredIndices の先頭から数える）
+  const SEARCH_RENDER_PAGE_SIZE = 50;
+  let searchRenderLimit = SEARCH_RENDER_PAGE_SIZE;
+  let searchRenderedCount = 0;
+  // 選択中 DB シートの保存済み PMID と照合の状態（savedPmidSyncSeq は古い照合応答を捨てるための連番）
+  let savedSearchPmids = new Set();
+  let isSavedPmidSyncing = false;
+  let savedPmidSyncFailed = false;
+  let savedPmidSyncSeq = 0;
+  // 実行中の検索結果の一括翻訳ジョブ（beginExclusiveJob のハンドル）。翻訳ボタンを押せないことを見た目でも示すために持つ
+  let translateSearchJob = null;
+  // 画面下の操作バー（スマホ幅）。html_js_main の初期化処理が、このファイルの DOMContentLoaded より先に
+  // resetSearchResultsUI を呼ぶので、用意できるまでは null
+  let saveActionBar = null;
+
+  /**
+   * 検索ページの保存先 DB シート選択欄の現在値を返す（未選択なら空文字）
+   * @returns {string}
+   */
+  function getSelectedDatabaseSheet() {
+    const dbSelect = document.getElementById("database-sheet");
+    return dbSelect ? dbSelect.value.trim() : "";
+  }
+
+  /**
+   * 検索結果と選択中 DB シートの保存済み PMID 集合を更新する
+   * @param {Array<string>} savedPmids
+   */
+  function setSavedSearchPmids(savedPmids) {
+    savedSearchPmids = new Set(
+      (Array.isArray(savedPmids) ? savedPmids : [])
+        .map(function (id) {
+          return String(id || "").trim();
+        })
+        .filter(Boolean),
+    );
+  }
+
+  /**
+   * 指定論文が選択中 DB シートに保存済みかどうかを返す
+   * @param {object} paper
+   * @returns {boolean}
+   */
+  function isSearchPaperSaved(paper) {
+    const pmid = window.getPaperPmid(paper);
+    return !!(pmid && savedSearchPmids && savedSearchPmids.has(pmid));
+  }
+
+  /**
+   * DB 画面での削除・移動・シート削除などにより、検索画面の保存済み照合が古くなったことを通知する
+   * @param {Array<string>} [affectedSheets]
+   */
+  window.invalidateSearchSavedPmids = function (affectedSheets) {
+    if (
+      !Array.isArray(appState.currentSearchResults) ||
+      appState.currentSearchResults.length === 0
+    ) {
+      return;
+    }
+    const dbSelect = document.getElementById("database-sheet");
+    const selectedDb = dbSelect ? dbSelect.value.trim() : "";
+    if (
+      Array.isArray(affectedSheets) &&
+      affectedSheets.length > 0 &&
+      selectedDb &&
+      affectedSheets.indexOf(selectedDb) === -1
+    ) {
+      return;
+    }
+    setSavedSearchPmids([]);
+    appState.searchSavedPmidsDirty = true;
+    const searchPage = document.getElementById("pubmed-search");
+    if (
+      searchPage &&
+      searchPage.classList.contains("active") &&
+      typeof window.refreshSavedPmidsForSelectedSheet === "function"
+    ) {
+      window.refreshSavedPmidsForSelectedSheet();
+    }
+  };
+
+  /**
+   * 検索結果プレビューで現在表示対象になっている添字（0始まり・ソート済み）を返す
+   * @returns {Array<number>}
+   */
+  function getVisibleSearchIndices() {
+    const list = appState.currentSearchResults || [];
+    const st = searchFilterState || {};
+    const applyUnsaved =
+      !!st.unsavedOnly &&
+      Boolean(getSelectedDatabaseSheet()) &&
+      !isSavedPmidSyncing &&
+      !savedPmidSyncFailed &&
+      !appState.searchSavedPmidsDirty;
+
+    const indices = window.filterAndSortPapers(list, {
+      query: st.query,
+      pubType: st.pubType,
+      retractionFilter: st.retractionFilter,
+      pmcOnly: !!st.pmcOnly,
+      unsavedOnly: applyUnsaved,
+      savedPmids: savedSearchPmids,
+      selectedOnly: !!st.selectedOnly,
+      selectedNos: appState.selectedPaperNos,
+      sortBy: st.sortBy || "no_asc",
+    });
+    searchFilteredIndices = indices;
+    return indices;
+  }
+  window.getVisibleSearchIndices = getVisibleSearchIndices; // html_js_paper_modal からも呼ぶ
+
+  /**
+   * 検索結果の絞り込み状態が初期値から変わっているかを判定する
+   * @returns {boolean}
+   */
+  function isSearchFilterActive() {
+    const st = searchFilterState || {};
+    return Boolean(
+      (st.query && st.query.trim()) ||
+        st.pubType ||
+        st.retractionFilter ||
+        st.pmcOnly ||
+        st.unsavedOnly ||
+        st.selectedOnly ||
+        (st.sortBy && st.sortBy !== "no_asc"),
+    );
+  }
+
+  /**
+   * 検索結果の折りたたみ領域（詳細フィルタ）内で有効な条件数を返す
+   * @returns {number}
+   */
+  function countActiveSearchAdvancedFilters() {
+    const st = searchFilterState || {};
+    let count = 0;
+    if (st.pubType) count++;
+    if (st.retractionFilter) count++;
+    if (st.pmcOnly) count++;
+    if (st.selectedOnly) count++;
+    if (st.sortBy && st.sortBy !== "no_asc") count++;
+    return count;
+  }
+
+  /**
+   * 検索結果の詳細フィルタ開閉状態とボタン表示を同期する
+   * @param {boolean} isOpen
+   */
+  function setSearchAdvancedFilterOpen(isOpen) {
+    const panel = document.getElementById("search-filter-advanced");
+    const toggleBtn = document.getElementById("search-filter-toggle-btn");
+    if (panel) panel.hidden = !isOpen;
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      toggleBtn.classList.toggle("is-open", isOpen);
+    }
+  }
+
+  /**
+   * 検索結果の詳細フィルタ開閉ボタン上の有効件数バッジと強調状態を更新する
+   */
+  function syncSearchAdvancedFilterUI() {
+    const count = countActiveSearchAdvancedFilters();
+    const toggleBtn = document.getElementById("search-filter-toggle-btn");
+    const badge = document.getElementById("search-filter-active-count");
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("is-active", count > 0);
+    }
+    if (badge) {
+      badge.textContent = count > 0 ? String(count) : "";
+      badge.hidden = count === 0;
+    }
+  }
+
+  /** 検索結果プレビューのUIと状態を初期化（検索式ワークベンチは任意で維持） */
+  window.resetSearchResultsUI = function () {
+    const resultsSection = document.getElementById("results-section");
+    const resultsPreviewDiv = document.getElementById("results-preview");
+    const resultsCountBadge = document.getElementById("results-count");
+    const resultsPmcCountBadge = document.getElementById("results-pmc-count");
+    const resultsSavedCountBadge = document.getElementById("results-saved-count");
+    const resultsFilterNote = document.getElementById("results-filter-note");
+    const resultsOriginBanner = document.getElementById("results-origin-banner");
+    const resultsOmittedBanner = document.getElementById("results-omitted-banner");
+    const resultsOmittedNarrowBtn = document.getElementById(
+      "resultsOmittedNarrowButton",
+    );
+    const resultsMissingBanner = document.getElementById("results-missing-banner");
+    const saveButton = document.getElementById("saveButton");
+    const saveButtonLabel = document.getElementById("saveButtonLabel");
+    const deselectAllBtn = document.getElementById("deselectAllSearchBtn");
+    const selectVisibleBtn = document.getElementById("selectVisibleSearchBtn");
+    const translateBtn = document.getElementById("translateSearchResultsBtn");
+    const translateBtnLabel = document.getElementById(
+      "translateSearchResultsBtnLabel",
+    );
+    const searchPaginationBar = document.getElementById("search-pagination-bar");
+
+    searchFilterState = {
+      query: "",
+      pubType: "",
+      retractionFilter: "",
+      pmcOnly: false,
+      unsavedOnly: false,
+      selectedOnly: false,
+      sortBy: "no_asc",
+    };
+    const setVal = function (id, val) {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+    };
+    const setChk = function (id, val) {
+      const el = document.getElementById(id);
+      if (el) {
+        el.checked = !!val;
+        el.disabled = true;
+      }
+    };
+    setVal("search-preview-query", "");
+    setVal("search-preview-pubtype", "");
+    setVal("search-preview-retraction", "");
+    setVal("search-preview-sort", "no_asc");
+    setChk("filter-pmc-only", false);
+    setChk("filter-unsaved-only", false);
+    setChk("filter-selected-only", false);
+    const queryClear = document.getElementById("search-preview-query-clear");
+    if (queryClear) queryClear.style.display = "none";
+    const filterResetBtn = document.getElementById("search-filter-reset-btn");
+    if (filterResetBtn) filterResetBtn.style.display = "none";
+    ["pmc-filter-toggle", "unsaved-filter-toggle", "selected-filter-toggle"].forEach(
+      function (id) {
+        const el = document.getElementById(id);
+        if (el) {
+          el.classList.remove("is-active", "is-disabled");
+          if (id === "unsaved-filter-toggle") el.title = "";
+        }
+      },
+    );
+    setSearchAdvancedFilterOpen(false);
+    syncSearchAdvancedFilterUI();
+
+    if (resultsSection) resultsSection.style.display = "none";
+    if (resultsPreviewDiv) resultsPreviewDiv.innerHTML = "";
+    if (searchPaginationBar) searchPaginationBar.style.display = "none";
+    if (resultsCountBadge) resultsCountBadge.textContent = "0件";
+    if (resultsPmcCountBadge) resultsPmcCountBadge.textContent = "PMCあり 0件";
+    if (resultsSavedCountBadge) {
+      resultsSavedCountBadge.textContent = "保存済み 0件";
+      resultsSavedCountBadge.style.display = "none";
+    }
+    if (resultsFilterNote) resultsFilterNote.style.display = "none";
+    if (resultsOriginBanner) resultsOriginBanner.style.display = "none";
+    if (resultsOmittedBanner) resultsOmittedBanner.style.display = "none";
+    if (resultsMissingBanner) resultsMissingBanner.style.display = "none";
+    if (resultsOmittedNarrowBtn) resultsOmittedNarrowBtn.style.display = "";
+    if (saveButton) saveButton.disabled = true;
+    if (saveButtonLabel) saveButtonLabel.textContent = "データベースに保存 (0件)";
+    const mobileSaveButton = document.getElementById("mobileSaveButton");
+    if (mobileSaveButton) mobileSaveButton.disabled = true;
+    if (saveActionBar) saveActionBar.setCount(0);
+    if (deselectAllBtn) deselectAllBtn.disabled = true;
+    if (selectVisibleBtn) selectVisibleBtn.disabled = true;
+    if (translateBtn) translateBtn.disabled = true;
+    if (translateBtnLabel) translateBtnLabel.textContent = "";
+
+    // 誤保存防止ガード 1: 取得・読み込みの直後は 1 件も選択しない（利用者がチェックした論文だけを保存する）
+    appState.selectedPaperNos = new Set();
+    searchFilteredIndices = [];
+    searchRenderLimit = SEARCH_RENDER_PAGE_SIZE;
+    searchRenderedCount = 0;
+    savedSearchPmids = new Set();
+    isSavedPmidSyncing = false;
+    savedPmidSyncFailed = false;
+    appState.searchSavedPmidsDirty = false;
+    savedPmidSyncSeq++;
+    appState.currentSearchResults = [];
+    appState.currentSearchId = "";
+    currentSearchOrigin = "search";
+    currentSearchOriginLabel = "";
+    lastSearchParams = null;
+  };
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    const databaseSheetInput = document.getElementById("database-sheet");
+
+    const loadCachedResultsButton = document.getElementById(
+      "loadCachedResultsButton",
+    );
+
+    // 検索結果プレビュー要素
+    const resultsSection = document.getElementById("results-section");
+    const resultsOriginBanner = document.getElementById("results-origin-banner");
+    const resultsOriginBadge = document.getElementById("results-origin-badge");
+    const resultsOriginBadgeText = document.getElementById(
+      "results-origin-badge-text",
+    );
+    const resultsOriginLabelEl = document.getElementById("results-origin-label");
+    const resultsOriginMissingEl = document.getElementById(
+      "results-origin-missing",
+    );
+    const resultsOriginDisclaimer = document.getElementById(
+      "results-origin-disclaimer",
+    );
+    const resultsOmittedBanner = document.getElementById(
+      "results-omitted-banner",
+    );
+    const resultsOmittedText = document.getElementById("results-omitted-text");
+    const resultsMissingBanner = document.getElementById("results-missing-banner");
+    const resultsMissingText = document.getElementById("results-missing-text");
+    const resultsOmittedNarrowButton = document.getElementById(
+      "resultsOmittedNarrowButton",
+    );
+    const resultsCountBadge = document.getElementById("results-count");
+    const resultsPmcCountBadge = document.getElementById("results-pmc-count");
+    const resultsSavedCountBadge = document.getElementById(
+      "results-saved-count",
+    );
+    const resultsFilterNote = document.getElementById("results-filter-note");
+    const resultsFilterNoteText = document.getElementById(
+      "results-filter-note-text",
+    );
+    const resultsPreviewDiv = document.getElementById("results-preview");
+    const searchPaginationBar = document.getElementById("search-pagination-bar");
+    const searchPaginationInfo = document.getElementById(
+      "search-pagination-info",
+    );
+    const searchLoadMoreBtn = document.getElementById("search-load-more-btn");
+    const searchShowAllBtn = document.getElementById("search-show-all-btn");
+
+    // 検索結果フィルタ要素
+    const searchPreviewQueryInput = document.getElementById(
+      "search-preview-query",
+    );
+    const searchPreviewQueryClear = document.getElementById(
+      "search-preview-query-clear",
+    );
+    const searchPreviewSortSelect = document.getElementById(
+      "search-preview-sort",
+    );
+    const searchPreviewPubtypeSelect = document.getElementById(
+      "search-preview-pubtype",
+    );
+    const searchPreviewRetractionSelect = document.getElementById(
+      "search-preview-retraction",
+    );
+    const filterUnsavedOnlyCheckbox = document.getElementById(
+      "filter-unsaved-only",
+    );
+    const unsavedFilterToggle = document.getElementById(
+      "unsaved-filter-toggle",
+    );
+    const filterPmcOnlyCheckbox = document.getElementById("filter-pmc-only");
+    const pmcFilterToggle = document.getElementById("pmc-filter-toggle");
+    const filterSelectedOnlyCheckbox = document.getElementById(
+      "filter-selected-only",
+    );
+    const selectedFilterToggle = document.getElementById(
+      "selected-filter-toggle",
+    );
+    const searchFilterResetBtn = document.getElementById(
+      "search-filter-reset-btn",
+    );
+    const searchFilterToggleBtn = document.getElementById(
+      "search-filter-toggle-btn",
+    );
+    const searchFilterAdvancedPanel = document.getElementById(
+      "search-filter-advanced",
+    );
+
+    // 手動選択＆保存要素
+    const deselectAllSearchBtn = document.getElementById("deselectAllSearchBtn");
+    const selectVisibleSearchBtn = document.getElementById(
+      "selectVisibleSearchBtn",
+    );
+    const saveButton = document.getElementById("saveButton");
+    const saveButtonLabel = document.getElementById("saveButtonLabel");
+    const translateSearchResultsBtn = document.getElementById(
+      "translateSearchResultsBtn",
+    );
+    const translateSearchResultsBtnLabel = document.getElementById(
+      "translateSearchResultsBtnLabel",
+    );
+
+    // 画面下の操作バー（スマホ幅）。保存の処理は元の保存ボタンに任せる
+    const mobileSaveButton = document.getElementById("mobileSaveButton");
+    const mobileSaveCountEl = document.getElementById("mobile-save-count");
+    const mobileSaveHiddenNoteEl = document.getElementById(
+      "mobile-save-hidden-note",
+    );
+    saveActionBar = window.createMobileActionBar(
+      document.getElementById("mobile-save-bar"),
+      saveButton,
+    );
+
+    // 撤回論文保存確認モーダル要素
+    const retractedSaveModal = document.getElementById(
+      "retractedSaveConfirmModal",
+    );
+    const closeRetractedSaveModalBtn = document.getElementById(
+      "closeRetractedSaveModal",
+    );
+    const cancelRetractedSaveButton = document.getElementById(
+      "cancelRetractedSaveButton",
+    );
+    const saveWithoutRetractedButton = document.getElementById(
+      "saveWithoutRetractedButton",
+    );
+    const confirmSaveWithRetractedButton = document.getElementById(
+      "confirmSaveWithRetractedButton",
+    );
+    const retractedSaveMessageEl = document.getElementById(
+      "retracted-save-confirm-message",
+    );
+
+    // 論文詳細モーダル内 eLink 探索セクション
+    const paperModalEl = document.getElementById("paperModal");
+
+    // --- 補足メッセージ付きの完了通知（destination は通知を押したときの行き先。showToast を参照） ---
+    function notifyDone(title, statusText, toastText, note, destination) {
+      window.updateStatus(statusText + (note || ""), note ? "warning" : "success");
+      window.showToast(
+        note ? "warning" : "success",
+        title,
+        toastText + (note ? ` (${note})` : ""),
+        5000,
+        destination,
+      );
+    }
+
+    /**
+     * 書誌を取得できなかった PMID の一覧の文（先頭 20 件まで。無ければ ""）
+     * @param {Array<string>} missingPmids
+     * @returns {string}
+     */
+    function buildMissingPmidsText(missingPmids) {
+      const missing = Array.isArray(missingPmids)
+        ? missingPmids.filter(Boolean)
+        : [];
+      if (missing.length === 0) return "";
+      const restCount = missing.length - 20;
+      const restSuffix = restCount > 0 ? ` ほか ${restCount} 件` : "";
+      return `PubMed で見つからなかった PMID（${missing.length}件）: ${missing.slice(0, 20).join(", ")}${restSuffix}`;
+    }
+
+    // --- 検索式での取得で、書誌を取得できなかった PMID の警告バナーを更新 ---
+    function updateResultsMissingBanner(missingPmids) {
+      if (!resultsMissingBanner || !resultsMissingText) return;
+      const text = buildMissingPmidsText(missingPmids);
+      resultsMissingText.textContent = text;
+      resultsMissingBanner.style.display = text ? "flex" : "none";
+    }
+
+    // --- 結果画面側の由来インフォバナーを更新（eLink探索・新着差分検索時） ---
+    function updateResultsOriginBanner(origin, originLabel, missingPmids) {
+      if (!resultsOriginBanner) return;
+      const meta = window.getSearchOriginMeta(origin);
+      const cleanLabel = String(originLabel || "").trim();
+      if (meta.isFormulaSearch && !cleanLabel) {
+        resultsOriginBanner.style.display = "none";
+        if (resultsOriginMissingEl) {
+          resultsOriginMissingEl.textContent = "";
+          resultsOriginMissingEl.style.display = "none";
+        }
+        return;
+      }
+      if (resultsOriginBadge) {
+        const icon = resultsOriginBadge.querySelector("i");
+        if (icon) {
+          icon.className = meta.isFormulaSearch
+            ? "fas fa-calendar-plus"
+            : meta.iconClass;
+        }
+      }
+      if (resultsOriginBadgeText) {
+        resultsOriginBadgeText.textContent = meta.isFormulaSearch
+          ? "新着差分"
+          : meta.badgeLabel;
+      }
+      if (resultsOriginLabelEl) {
+        resultsOriginLabelEl.textContent = cleanLabel || meta.label;
+      }
+      if (resultsOriginMissingEl) {
+        const missingText = buildMissingPmidsText(missingPmids);
+        resultsOriginMissingEl.textContent = missingText;
+        resultsOriginMissingEl.style.display = missingText ? "block" : "none";
+      }
+      if (resultsOriginDisclaimer) {
+        resultsOriginDisclaimer.style.display = meta.isElink ? "flex" : "none";
+      }
+      resultsOriginBanner.style.display = "flex";
+    }
+
+    // --- 結果画面側の上限超過警告バナーを更新（未取得件数はサーバーの omittedCount を正とし、上限は getAppLimits から読む） ---
+    function updateResultsOmittedBanner(
+      totalCount,
+      omittedCount,
+      sortLabel,
+      origin,
+    ) {
+      if (!resultsOmittedBanner || !resultsOmittedText) return;
+      const effectiveOrigin = origin || "search";
+      const warnMsg = window.formatOmittedWarningText(
+        totalCount,
+        window.getAppLimits().maxSearchResults,
+        sortLabel,
+        false,
+        omittedCount,
+        effectiveOrigin,
+      );
+      if (resultsOmittedNarrowButton) {
+        resultsOmittedNarrowButton.style.display =
+          effectiveOrigin === "search" ? "" : "none";
+      }
+      if (warnMsg) {
+        resultsOmittedText.textContent = warnMsg;
+        resultsOmittedBanner.style.display = "flex";
+      } else {
+        resultsOmittedText.textContent = "";
+        resultsOmittedBanner.style.display = "none";
+      }
+    }
+
+    // --- 保存ボタンの表記と活性状態を誤保存防止ガード付きで更新 ---
+    function updateSaveButtonState() {
+      const summary = window.computeSaveSelectionSummary(
+        appState.currentSearchResults,
+        appState.selectedPaperNos,
+        searchFilteredIndices,
+      );
+      if (saveButtonLabel) {
+        saveButtonLabel.textContent = summary.buttonLabel;
+      }
+      if (saveButton) {
+        saveButton.disabled = !!isSavedPmidSyncing || !summary.canSave;
+      }
+      if (deselectAllSearchBtn) {
+        deselectAllSearchBtn.disabled = summary.totalSelected === 0;
+      }
+      if (selectVisibleSearchBtn) {
+        selectVisibleSearchBtn.disabled =
+          !Array.isArray(searchFilteredIndices) ||
+          searchFilteredIndices.length === 0;
+      }
+      if (mobileSaveCountEl) {
+        mobileSaveCountEl.textContent = `${summary.totalSelected}件を選択中`;
+      }
+      if (mobileSaveHiddenNoteEl) {
+        // 誤保存防止ガード 2: 保存ボタンと同じく、絞り込みで隠れている件数も出す
+        mobileSaveHiddenNoteEl.textContent =
+          summary.hiddenSelected > 0
+            ? `うち非表示 ${summary.hiddenSelected}件`
+            : "";
+      }
+      if (mobileSaveButton && saveButton) {
+        mobileSaveButton.disabled = saveButton.disabled;
+      }
+      saveActionBar.setCount(summary.totalSelected);
+      return summary;
+    }
+
+    /**
+     * 「アブストラクト翻訳」ボタンの件数表示と活性状態を更新する。
+     * 対象は絞り込み条件に一致する全件（段階描画で未描画の論文を含む）のうち未翻訳のもの。
+     * searchFilteredIndices は displaySearchResults が直前に getVisibleSearchIndices で更新している
+     * @returns {number} 翻訳対象の件数
+     */
+    function updateTranslateSearchButtonState() {
+      const count = window.buildSearchTranslationTargets(
+        appState.currentSearchResults,
+        searchFilteredIndices,
+      ).length;
+      const isRunning = !!(translateSearchJob && translateSearchJob.isActive());
+      if (translateSearchResultsBtnLabel) {
+        // 件数はスマホ幅では隠す（.label-desktop-only）ので、ボタン名とは別の span に入れる
+        translateSearchResultsBtnLabel.textContent =
+          count > 0 ? `（${count}件）` : "";
+      }
+      if (translateSearchResultsBtn) {
+        translateSearchResultsBtn.disabled = isRunning || count === 0;
+      }
+      return count;
+    }
+
+    /**
+     * 件数バッジと段階描画のページネーションバーを、描画済み件数に合わせて更新する
+     */
+    function updateSearchPaginationUI() {
+      const total = (appState.currentSearchResults || []).length;
+      const matched = (searchFilteredIndices || []).length;
+      const rendered = searchRenderedCount || 0;
+      const remaining = Math.max(0, matched - rendered);
+      // 並び替えだけでは一致件数が変わらないので、「一致」の表記は件数が減ったときだけ出す
+      const isNarrowed = matched !== total;
+
+      if (resultsCountBadge) {
+        if (remaining > 0) {
+          resultsCountBadge.textContent = isNarrowed
+            ? `表示 ${rendered} / 一致 ${matched}件（全${total}件）`
+            : `表示 ${rendered} / 全${total}件`;
+        } else {
+          resultsCountBadge.textContent = isNarrowed
+            ? `表示 ${matched} / 全${total}件`
+            : `${total}件`;
+        }
+      }
+
+      if (!searchPaginationBar) return;
+      if (remaining <= 0) {
+        searchPaginationBar.style.display = "none";
+        return;
+      }
+      searchPaginationBar.style.display = "flex";
+      if (searchPaginationInfo) {
+        searchPaginationInfo.textContent = `${rendered} / ${matched} 件を表示中（残り ${remaining} 件）`;
+      }
+      if (searchLoadMoreBtn) {
+        const nextStep = Math.min(SEARCH_RENDER_PAGE_SIZE, remaining);
+        searchLoadMoreBtn.innerHTML = `<i class="fas fa-chevron-down" aria-hidden="true"></i> さらに${nextStep}件を表示`;
+      }
+    }
+
+    /**
+     * searchFilteredIndices の [fromPos, toPos) 範囲のカードだけを追加描画する（描画済みのカードは残す）
+     * @param {number} fromPos
+     * @param {number} toPos
+     */
+    function appendSearchResultCards(fromPos, toPos) {
+      if (!resultsPreviewDiv) return;
+      const list = appState.currentSearchResults || [];
+      const indices = searchFilteredIndices || [];
+      const end = Math.min(toPos, indices.length);
+      if (fromPos >= end) {
+        updateSearchPaginationUI();
+        return;
+      }
+
+      const fragment = document.createDocumentFragment();
+      for (let pos = fromPos; pos < end; pos++) {
+        const index = indices[pos];
+        const paper = list[index];
+        if (!paper) continue;
+        const paperNo = index + 1;
+        const paperElement = window.createPaperCardElement(paper, {
+          index: index,
+          paperNumber: paperNo,
+          // アニメーションの遅延は今回追加する分の中での位置で決める（続きを描画したときに長くなりすぎないように）
+          displayPos: pos - fromPos,
+          showCheckbox: true,
+          // 詳細モーダルの S キーで未描画の論文を切り替えた場合も、描画時に選択集合を見るので状態が一致する
+          isChecked: appState.selectedPaperNos.has(paperNo),
+          isSaved: isSearchPaperSaved(paper),
+          paperNoAttr: String(paperNo),
+        });
+        fragment.appendChild(paperElement);
+      }
+      resultsPreviewDiv.appendChild(fragment);
+      searchRenderedCount = end;
+      updateSearchPaginationUI();
+    }
+
+    // --- 絞り込みで隠れている選択論文がある場合の注記文を組み立てる ---
+    function buildHiddenSelectedNoteText(hiddenSelected) {
+      return `現在の絞り込みで非表示になっている論文のうち ${hiddenSelected} 件が保存対象に選択されています（保存ボタンの件数に含まれます）。絞り込みに一致する論文だけを保存したい場合は「選択解除」→「一致全件を選択」を使ってください。`;
+    }
+
+    // --- 検索結果の描画（絞り込み・ソート・50件段階描画対応） ---
+    // opts.keepRenderLimit: 真なら描画する予定の件数とスクロール位置を保つ（選択や保存済み照合が変わっただけのとき）。
+    // 偽なら先頭の 50 件と先頭スクロールに戻す（結果の差し替えや、絞り込み条件の変更で一致する集合が変わったとき）
+    function displaySearchResults(papers, opts) {
+      if (!resultsPreviewDiv) return;
+      const o = opts || {};
+      const list = papers || [];
+      const prevScrollTop = resultsPreviewDiv.scrollTop;
+      if (!o.keepRenderLimit) {
+        searchRenderLimit = SEARCH_RENDER_PAGE_SIZE;
+      }
+      const pmcCount = list.filter((p) => window.hasPmcFullText(p)).length;
+      const savedCount = list.filter((p) => isSearchPaperSaved(p)).length;
+      const hasSelectedDb = Boolean(getSelectedDatabaseSheet());
+      if (!hasSelectedDb && searchFilterState && searchFilterState.unsavedOnly) {
+        searchFilterState.unsavedOnly = false;
+      }
+      const visibleIndices = getVisibleSearchIndices();
+      const isSyncing = !!isSavedPmidSyncing;
+      const st = searchFilterState || {};
+      const filterActive = isSearchFilterActive();
+
+      if (resultsPmcCountBadge) {
+        resultsPmcCountBadge.textContent = `PMCあり ${pmcCount}件`;
+      }
+      if (resultsSavedCountBadge) {
+        if (isSyncing) {
+          resultsSavedCountBadge.textContent = "保存済み照合中...";
+          resultsSavedCountBadge.style.display = "inline-flex";
+        } else {
+          resultsSavedCountBadge.textContent = `保存済み ${savedCount}件`;
+          resultsSavedCountBadge.style.display =
+            savedCount > 0 ? "inline-flex" : "none";
+        }
+      }
+      if (filterPmcOnlyCheckbox) {
+        filterPmcOnlyCheckbox.disabled = list.length === 0;
+        filterPmcOnlyCheckbox.checked = !!st.pmcOnly;
+      }
+      if (pmcFilterToggle) {
+        pmcFilterToggle.classList.toggle("is-active", !!st.pmcOnly);
+      }
+      const unsavedDisabled = list.length === 0 || isSyncing || !hasSelectedDb;
+      if (filterUnsavedOnlyCheckbox) {
+        filterUnsavedOnlyCheckbox.disabled = unsavedDisabled;
+        filterUnsavedOnlyCheckbox.checked = !!st.unsavedOnly;
+      }
+      if (unsavedFilterToggle) {
+        unsavedFilterToggle.classList.toggle("is-active", !!st.unsavedOnly);
+        unsavedFilterToggle.classList.toggle("is-disabled", unsavedDisabled);
+        unsavedFilterToggle.title = !hasSelectedDb
+          ? "保存先シートを選択すると、未保存の論文だけで絞り込めます"
+          : "";
+      }
+      if (filterSelectedOnlyCheckbox) {
+        filterSelectedOnlyCheckbox.disabled = list.length === 0;
+        filterSelectedOnlyCheckbox.checked = !!st.selectedOnly;
+      }
+      if (selectedFilterToggle) {
+        selectedFilterToggle.classList.toggle("is-active", !!st.selectedOnly);
+      }
+      if (searchFilterResetBtn) {
+        searchFilterResetBtn.style.display = filterActive ? "inline-flex" : "none";
+      }
+      if (searchPreviewQueryClear) {
+        searchPreviewQueryClear.style.display =
+          st.query && st.query.trim() ? "inline-flex" : "none";
+      }
+      syncSearchAdvancedFilterUI();
+
+      const summary = updateSaveButtonState();
+      updateTranslateSearchButtonState();
+
+      if (resultsFilterNote) {
+        if (isSyncing && list.length > 0) {
+          resultsFilterNote.style.display = "flex";
+          if (resultsFilterNoteText) {
+            resultsFilterNoteText.textContent =
+              "選択中のデータベースシートと保存済み論文を照合中です（完了まで保存ボタンは一時無効になります）。";
+          }
+        } else if (summary.hiddenSelected > 0) {
+          resultsFilterNote.style.display = "flex";
+          if (resultsFilterNoteText) {
+            resultsFilterNoteText.textContent = buildHiddenSelectedNoteText(
+              summary.hiddenSelected,
+            );
+          }
+        } else {
+          resultsFilterNote.style.display = "none";
+        }
+      }
+
+      resultsPreviewDiv.innerHTML = "";
+      searchRenderedCount = 0;
+      if (list.length === 0) {
+        updateSearchPaginationUI();
+        resultsPreviewDiv.scrollTop = 0;
+        resultsPreviewDiv.innerHTML = `
+          <div class="empty-state empty-state-card">
+            <i class="fas fa-search" aria-hidden="true"></i>
+            <p>条件に一致する検索結果がありませんでした。</p>
+          </div>`;
+        return;
+      }
+
+      if (visibleIndices.length === 0) {
+        updateSearchPaginationUI();
+        resultsPreviewDiv.scrollTop = 0;
+        resultsPreviewDiv.innerHTML = `
+          <div class="empty-state empty-state-card">
+            <i class="fas fa-filter" aria-hidden="true"></i>
+            <p>現在の絞り込み条件に一致する論文がありません。「条件クリア」で全${list.length}件を再表示できます。</p>
+          </div>`;
+        return;
+      }
+
+      appendSearchResultCards(0, searchRenderLimit);
+      resultsPreviewDiv.scrollTop = o.keepRenderLimit ? prevScrollTop : 0;
+      window.syncModalSelectionButton();
+    }
+
+    /**
+     * 検索結果を差し替える前に、検索結果の論文を表示中の詳細モーダルを閉じる（差し替えで添字がずれるため）。
+     * 処理中に DB 側の論文の詳細を開き直していた場合は、その閲覧を妨げない
+     */
+    function closeSearchPaperModalBeforeReplace() {
+      if (
+        paperModalEl &&
+        paperModalEl.classList.contains("show") &&
+        (window.isPageActive("pubmed-search") ||
+          appState.currentPaperSource === "search")
+      ) {
+        paperModalEl.classList.remove("show");
+      }
+    }
+
+    // --- 検索結果を受け取って表示する共通処理（選択は resetSearchResultsUI で空になる） ---
+    // 検索結果プレビューのクリアはここで行う（段階実行の途中で中断・失敗したときは、既存の結果を画面に残すため）
+    function applyFetchedSearchResult(data, searchParams, databaseSheet, responseMessage) {
+      const papers = data.papers || [];
+      closeSearchPaperModalBeforeReplace();
+      window.resetSearchResultsUI();
+      // 件数確認済みの条件は、完了時のフォーム値ではなく開始時に固定した検索条件で記録する
+      window.applyFormulaWorkbenchState(data, false, {
+        conditionSignature: window.buildFormulaConditionSignature(
+          data.coreFormula || "",
+          searchParams,
+        ),
+      });
+      if (resultsSection) window.revealSection(resultsSection);
+
+      const resultOriginLabel = (data && data.originLabel) || "";
+      appState.currentSearchResults = papers;
+      appState.currentSearchId = data.searchId || "";
+      currentSearchOrigin = "search";
+      currentSearchOriginLabel = resultOriginLabel;
+      lastSearchParams = searchParams;
+      window.updateCachedResultsBadge(papers.length);
+      updateResultsOriginBanner("search", resultOriginLabel);
+      updateResultsMissingBanner(data.missingPmids);
+
+      const sortLabel =
+        data.sortLabel ||
+        (data.sort === "pub_date" ? "出版日 新しい順" : "関連度順（Best Match）");
+      const omittedCount =
+        typeof data.omittedCount === "number" ? data.omittedCount : 0;
+      updateResultsOmittedBanner(
+        typeof data.totalCount === "number" ? data.totalCount : papers.length,
+        omittedCount,
+        sortLabel,
+        "search",
+      );
+
+      const currentSelectedDb = databaseSheetInput
+        ? databaseSheetInput.value.trim()
+        : "";
+      if (currentSelectedDb && currentSelectedDb === databaseSheet) {
+        setSavedSearchPmids(data.savedPmids || []);
+        displaySearchResults(papers);
+      } else {
+        setSavedSearchPmids([]);
+        displaySearchResults(papers);
+        if (currentSelectedDb) {
+          refreshSavedPmidsForSelectedSheet();
+        }
+      }
+
+      notifyDone(
+        "検索完了",
+        "検索が完了しました。",
+        `${papers.length}件の論文を取得しました。` +
+          buildBackgroundResultHint(),
+        responseMessage || "",
+        { place: "results" },
+      );
+    }
+    window.applyFetchedSearchResult = applyFetchedSearchResult; // html_js_search_pipeline からも呼ぶ
+
+    /**
+     * 処理の完了時に検索ページ以外を見ていた場合の案内文（強制遷移はせず、裏で結果だけ反映する）
+     * @returns {string} 検索ページ表示中なら空文字
+     */
+    function buildBackgroundResultHint() {
+      return window.isPageActive("pubmed-search")
+        ? ""
+        : " 結果は「PubMed論文検索」ページで確認できます。";
+    }
+
+    // --- 詳細モーダル表示中の保存選択トグル（S キー＆ボタン共通） ---
+    window.toggleCurrentPaperSelection = function () {
+      if (
+        appState.currentPaperSource !== "search" ||
+        appState.currentPaperIndex < 0 ||
+        // 一覧が差し替わっていたら、同じ番号の別の論文を選ばない
+        appState.currentSearchResults[appState.currentPaperIndex] !==
+          window.getDisplayedPaper()
+      ) {
+        return;
+      }
+      const index = appState.currentPaperIndex;
+      const paperNo = index + 1;
+      const nowSelected = !appState.selectedPaperNos.has(paperNo);
+      if (nowSelected) {
+        appState.selectedPaperNos.add(paperNo);
+      } else {
+        appState.selectedPaperNos.delete(paperNo);
+      }
+
+      window.syncModalSelectionButton();
+
+      // 保存選択済みのみフィルタが ON のときは一覧全体を再描画（段階描画の位置は保つ）、そうでなければ対象カードだけ高速更新
+      if (searchFilterState && searchFilterState.selectedOnly) {
+        displaySearchResults(appState.currentSearchResults, {
+          keepRenderLimit: true,
+        });
+      } else {
+        if (resultsPreviewDiv) {
+          const card = resultsPreviewDiv.querySelector(
+            `.paper-item[data-paper-no="${paperNo}"]`,
+          );
+          if (card) {
+            card.classList.toggle("is-checked", nowSelected);
+            const cb = card.querySelector(".paper-select-checkbox");
+            if (cb) cb.checked = nowSelected;
+          }
+        }
+        const summary = updateSaveButtonState();
+        if (resultsFilterNote && !isSavedPmidSyncing) {
+          if (summary.hiddenSelected > 0) {
+            resultsFilterNote.style.display = "flex";
+            if (resultsFilterNoteText) {
+              resultsFilterNoteText.textContent = buildHiddenSelectedNoteText(
+                summary.hiddenSelected,
+              );
+            }
+          } else {
+            resultsFilterNote.style.display = "none";
+          }
+        }
+      }
+    };
+
+
+    // --- 選択中 DB シートの保存済み PMID を軽量再照合する ---
+    function refreshSavedPmidsForSelectedSheet() {
+      const list = appState.currentSearchResults || [];
+      const reqSeq = ++savedPmidSyncSeq;
+      setSavedSearchPmids([]);
+      savedPmidSyncFailed = false;
+      appState.searchSavedPmidsDirty = false;
+
+      if (list.length === 0) {
+        isSavedPmidSyncing = false;
+        return;
+      }
+      const selectedDb = databaseSheetInput
+        ? databaseSheetInput.value.trim()
+        : "";
+      // 照合の開始・完了・失敗のどれでも段階描画の位置を保つ（DB を切り替えたときに展開した一覧が閉じないように）
+      if (!selectedDb) {
+        isSavedPmidSyncing = false;
+        displaySearchResults(list, { keepRenderLimit: true });
+        return;
+      }
+      const pmids = list.map((p) => window.getPaperPmid(p)).filter(Boolean);
+      if (pmids.length === 0) {
+        isSavedPmidSyncing = false;
+        displaySearchResults(list, { keepRenderLimit: true });
+        return;
+      }
+
+      isSavedPmidSyncing = true;
+      displaySearchResults(list, { keepRenderLimit: true });
+
+      window.callServer(
+        "getDatabasePmids",
+        { databaseSheet: selectedDb, pmids: pmids },
+        {
+          operation: "保存済み照合",
+          quiet: true,
+          onSuccess: function (response) {
+            if (
+              reqSeq !== savedPmidSyncSeq ||
+              (databaseSheetInput &&
+                databaseSheetInput.value.trim() !== selectedDb)
+            ) {
+              return;
+            }
+            isSavedPmidSyncing = false;
+            savedPmidSyncFailed = false;
+            appState.searchSavedPmidsDirty = false;
+            const savedPmids =
+              response && response.data && response.data.savedPmids
+                ? response.data.savedPmids
+                : [];
+            setSavedSearchPmids(savedPmids);
+            displaySearchResults(appState.currentSearchResults, {
+              keepRenderLimit: true,
+            });
+          },
+          onError: function () {
+            if (reqSeq !== savedPmidSyncSeq) return;
+            isSavedPmidSyncing = false;
+            savedPmidSyncFailed = true;
+            setSavedSearchPmids([]);
+            const hadUnsavedFilter = !!(
+              searchFilterState && searchFilterState.unsavedOnly
+            );
+            if (hadUnsavedFilter) {
+              searchFilterState.unsavedOnly = false;
+              if (filterUnsavedOnlyCheckbox) {
+                filterUnsavedOnlyCheckbox.checked = false;
+              }
+            }
+            displaySearchResults(appState.currentSearchResults, {
+              keepRenderLimit: true,
+            });
+            if (hadUnsavedFilter) {
+              window.showToast(
+                "warning",
+                "保存済み照合に失敗",
+                "選択中データベースの保存済み照合に失敗したため、「未保存のみ」を解除しました。",
+              );
+            }
+          },
+        },
+      );
+    }
+    window.refreshSavedPmidsForSelectedSheet =
+      refreshSavedPmidsForSelectedSheet;
+
+    if (databaseSheetInput) {
+      databaseSheetInput.addEventListener("change", function () {
+        if (
+          Array.isArray(appState.currentSearchResults) &&
+          appState.currentSearchResults.length > 0
+        ) {
+          refreshSavedPmidsForSelectedSheet();
+        }
+      });
+    }
+
+    // --- 一時保管シート（PubMed_Output）読み込みボタン処理 ---
+    if (loadCachedResultsButton) {
+      loadCachedResultsButton.addEventListener("click", function () {
+        window.callServer("loadPubMedOutputSheet", undefined, {
+          operation: "一時保管シートの読み込み",
+          lockKey: "pubmedOutputFetch",
+          exclusive: true,
+          status: "PubMed_Output シートから検索結果を読み込み中...",
+          onSuccess: function (response) {
+            const data = response.data || {};
+            const papers = data.papers || [];
+            window.updateCachedResultsBadge(papers.length);
+
+            if (papers.length === 0) {
+              const emptyMsg =
+                response.message ||
+                "一時保管シート（PubMed_Output）に保存されている検索結果はありません。";
+              window.updateStatus(emptyMsg, "info");
+              window.showToast("info", "一時保管データなし", emptyMsg);
+              return;
+            }
+
+            closeSearchPaperModalBeforeReplace();
+            window.resetSearchUI();
+
+            const restoredOrigin = data.origin || "search";
+            const restoredOriginLabel = data.originLabel || "";
+
+            if (restoredOrigin === "search" && data.hasMeta && data.searchParams) {
+              window.applySearchParamsToForm(data.searchParams, data.databaseSheet);
+              // 新着差分の結果なら、その条件も戻す（下の applyFormulaWorkbenchState が条件の署名に含める）
+              window.setSearchDeltaState(
+                {
+                  entrezDateFrom: data.searchParams.entrezDateFrom,
+                  baseSearchId: data.searchParams.deltaBaseSearchId,
+                },
+                { skipStaleSync: true },
+              );
+              lastSearchParams = data.searchParams;
+            } else {
+              lastSearchParams = null;
+              // 非検索式由来の一時保管復元時も、DB シート未選択なら記録先 DB を反映する
+              if (
+                databaseSheetInput &&
+                !databaseSheetInput.value.trim() &&
+                data.databaseSheet
+              ) {
+                const exists = Array.from(databaseSheetInput.options).some(
+                  (opt) => opt.value === data.databaseSheet,
+                );
+                if (exists) databaseSheetInput.value = data.databaseSheet;
+              }
+            }
+
+            if (
+              restoredOrigin === "search" &&
+              (data.coreFormula || data.finalFormula || data.formula)
+            ) {
+              window.applyFormulaWorkbenchState(
+                {
+                  coreFormula: data.coreFormula || data.formula || "",
+                  finalFormula: data.finalFormula || data.formula || "",
+                  queryTranslation: data.queryTranslation || "",
+                  searchModel: data.searchModel || "",
+                  searchEffort: data.searchEffort || "",
+                  totalCount:
+                    typeof data.totalCount === "number"
+                      ? data.totalCount
+                      : papers.length,
+                  omittedCount:
+                    typeof data.omittedCount === "number"
+                      ? data.omittedCount
+                      : 0,
+                  sort: (data.searchParams && data.searchParams.sort) || "relevance",
+                  appliedFilters: [],
+                },
+                false,
+              );
+            }
+
+            if (resultsSection) window.revealSection(resultsSection);
+            appState.currentSearchResults = papers;
+            appState.currentSearchId = data.searchId || "";
+            currentSearchOrigin = restoredOrigin;
+            currentSearchOriginLabel = restoredOriginLabel;
+            updateResultsOriginBanner(restoredOrigin, restoredOriginLabel);
+
+            const sortLabel =
+              data.searchParams && data.searchParams.sort === "pub_date"
+                ? "出版日 新しい順"
+                : "関連度順（Best Match）";
+            const restoredOmitted =
+              typeof data.omittedCount === "number" ? data.omittedCount : 0;
+            updateResultsOmittedBanner(
+              typeof data.totalCount === "number" ? data.totalCount : papers.length,
+              restoredOmitted,
+              sortLabel,
+              restoredOrigin,
+            );
+
+            const currentSelectedDb = databaseSheetInput
+              ? databaseSheetInput.value.trim()
+              : "";
+            if (
+              currentSelectedDb &&
+              currentSelectedDb === (data.databaseSheet || "")
+            ) {
+              setSavedSearchPmids(data.savedPmids || []);
+              displaySearchResults(papers);
+            } else {
+              setSavedSearchPmids([]);
+              displaySearchResults(papers);
+              if (currentSelectedDb) {
+                refreshSavedPmidsForSelectedSheet();
+              }
+            }
+
+            const notes = [];
+            if (!data.hasMeta) {
+              notes.push(
+                "前回の検索条件は記録されていないため、保存時の検索ワードにはフォームの入力値が使用されます。",
+              );
+            }
+            notifyDone(
+              "読み込み完了",
+              "一時保管シートの検索結果を読み込みました。",
+              `PubMed_Output から ${papers.length} 件の論文を再表示しました。`,
+              notes.join(" "),
+              { place: "results" },
+            );
+          },
+        });
+      });
+    }
+
+    // --- 検索結果プレビューのクライアント側リアルタイム絞り込み＆ソート ---
+    let searchQueryDebounceTimer = null;
+    if (searchPreviewQueryInput) {
+      searchPreviewQueryInput.addEventListener("input", function () {
+        if (searchQueryDebounceTimer) clearTimeout(searchQueryDebounceTimer);
+        searchQueryDebounceTimer = setTimeout(function () {
+          searchFilterState.query = searchPreviewQueryInput.value;
+          displaySearchResults(appState.currentSearchResults);
+        }, 120);
+      });
+    }
+    if (searchPreviewQueryClear) {
+      searchPreviewQueryClear.addEventListener("click", function () {
+        if (searchPreviewQueryInput) searchPreviewQueryInput.value = "";
+        searchFilterState.query = "";
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+    if (searchPreviewSortSelect) {
+      searchPreviewSortSelect.addEventListener("change", function () {
+        searchFilterState.sortBy = searchPreviewSortSelect.value;
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+    if (searchPreviewPubtypeSelect) {
+      searchPreviewPubtypeSelect.addEventListener("change", function () {
+        searchFilterState.pubType = searchPreviewPubtypeSelect.value;
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+    if (searchPreviewRetractionSelect) {
+      searchPreviewRetractionSelect.addEventListener("change", function () {
+        searchFilterState.retractionFilter =
+          searchPreviewRetractionSelect.value;
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+    if (filterUnsavedOnlyCheckbox) {
+      filterUnsavedOnlyCheckbox.addEventListener("change", function () {
+        searchFilterState.unsavedOnly = !!filterUnsavedOnlyCheckbox.checked;
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+    if (filterPmcOnlyCheckbox) {
+      filterPmcOnlyCheckbox.addEventListener("change", function () {
+        searchFilterState.pmcOnly = !!filterPmcOnlyCheckbox.checked;
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+    if (filterSelectedOnlyCheckbox) {
+      filterSelectedOnlyCheckbox.addEventListener("change", function () {
+        searchFilterState.selectedOnly =
+          !!filterSelectedOnlyCheckbox.checked;
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+    if (searchFilterToggleBtn && searchFilterAdvancedPanel) {
+      searchFilterToggleBtn.addEventListener("click", function () {
+        setSearchAdvancedFilterOpen(searchFilterAdvancedPanel.hidden);
+      });
+    }
+    if (searchFilterResetBtn) {
+      searchFilterResetBtn.addEventListener("click", function () {
+        searchFilterState = {
+          query: "",
+          pubType: "",
+          retractionFilter: "",
+          pmcOnly: false,
+          unsavedOnly: false,
+          selectedOnly: false,
+          sortBy: "no_asc",
+        };
+        if (searchPreviewQueryInput) searchPreviewQueryInput.value = "";
+        if (searchPreviewPubtypeSelect) searchPreviewPubtypeSelect.value = "";
+        if (searchPreviewRetractionSelect)
+          searchPreviewRetractionSelect.value = "";
+        if (searchPreviewSortSelect) searchPreviewSortSelect.value = "no_asc";
+        if (filterUnsavedOnlyCheckbox) filterUnsavedOnlyCheckbox.checked = false;
+        if (filterPmcOnlyCheckbox) filterPmcOnlyCheckbox.checked = false;
+        if (filterSelectedOnlyCheckbox)
+          filterSelectedOnlyCheckbox.checked = false;
+        displaySearchResults(appState.currentSearchResults);
+      });
+    }
+
+    // --- 手動チェックボックス（イベント委譲）＆一括選択ツールバー ---
+    if (resultsPreviewDiv) {
+      resultsPreviewDiv.addEventListener("click", function (event) {
+        const btn = event.target.closest(".expand-btn");
+        if (!btn || !resultsPreviewDiv.contains(btn)) return;
+        const paperIndex = parseInt(btn.getAttribute("data-index"), 10);
+        if (!isNaN(paperIndex) && appState.currentSearchResults[paperIndex]) {
+          window.showPaperDetails(
+            appState.currentSearchResults[paperIndex],
+            paperIndex,
+            "search",
+          );
+        }
+      });
+
+      resultsPreviewDiv.addEventListener("change", function (event) {
+        const cb = event.target.closest(".paper-select-checkbox");
+        if (!cb || !resultsPreviewDiv.contains(cb)) return;
+        const paperIndex = parseInt(cb.getAttribute("data-index"), 10);
+        if (isNaN(paperIndex)) return;
+        const paperNo = paperIndex + 1;
+        if (cb.checked) {
+          appState.selectedPaperNos.add(paperNo);
+        } else {
+          appState.selectedPaperNos.delete(paperNo);
+        }
+        const card = cb.closest(".paper-item");
+        if (card) card.classList.toggle("is-checked", cb.checked);
+
+        if (searchFilterState.selectedOnly && !cb.checked) {
+          displaySearchResults(appState.currentSearchResults, {
+            keepRenderLimit: true,
+          });
+        } else {
+          const summary = updateSaveButtonState();
+          if (resultsFilterNote && !isSavedPmidSyncing) {
+            if (summary.hiddenSelected > 0) {
+              resultsFilterNote.style.display = "flex";
+              if (resultsFilterNoteText) {
+                resultsFilterNoteText.textContent = buildHiddenSelectedNoteText(
+                  summary.hiddenSelected,
+                );
+              }
+            } else {
+              resultsFilterNote.style.display = "none";
+            }
+          }
+        }
+      });
+    }
+
+    // 選択は一致した全件（未描画の 51 件目以降を含む）に適用し、段階描画の位置は保つ
+    if (deselectAllSearchBtn) {
+      deselectAllSearchBtn.addEventListener("click", function () {
+        appState.selectedPaperNos = new Set();
+        displaySearchResults(appState.currentSearchResults, {
+          keepRenderLimit: true,
+        });
+      });
+    }
+    if (selectVisibleSearchBtn) {
+      selectVisibleSearchBtn.addEventListener("click", function () {
+        const bulk = window.resolveBulkSelection(
+          appState.currentSearchResults,
+          getVisibleSearchIndices(),
+        );
+        bulk.nos.forEach(function (no) {
+          appState.selectedPaperNos.add(no);
+        });
+        displaySearchResults(appState.currentSearchResults, {
+          keepRenderLimit: true,
+        });
+        // すでに 1 件ずつチェックした撤回済み論文は、選択したままなので数えない
+        const skippedCount = bulk.retractedNos.filter(function (no) {
+          return !appState.selectedPaperNos.has(no);
+        }).length;
+        if (skippedCount > 0) {
+          window.showToast(
+            "info",
+            "撤回済み論文は選択していません",
+            `撤回済み論文 ${skippedCount} 件は選択から除きました。保存する場合は、その論文に 1 件ずつチェックを入れてください。`,
+          );
+        }
+      });
+    }
+
+    // --- 段階描画（さらに50件 / すべて表示） ---
+    if (searchLoadMoreBtn) {
+      searchLoadMoreBtn.addEventListener("click", function () {
+        const prev = searchRenderedCount || 0;
+        searchRenderLimit = prev + SEARCH_RENDER_PAGE_SIZE;
+        appendSearchResultCards(prev, searchRenderLimit);
+      });
+    }
+    if (searchShowAllBtn) {
+      searchShowAllBtn.addEventListener("click", function () {
+        const prev = searchRenderedCount || 0;
+        const totalMatched = (searchFilteredIndices || []).length;
+        searchRenderLimit = totalMatched;
+        appendSearchResultCards(prev, totalMatched);
+      });
+    }
+
+    // --- 検索結果のアブストラクト一括翻訳（チャンク実行） ---
+    // 絞り込み条件に一致する未翻訳の論文を、開始時点で照合キー（PMID と No.）にして確定し、
+    // translateSearchOutputAbstractsChunk で 12 件ずつ翻訳する。訳は PubMed_Output の M 列（PM_AbstractJa）に保存され、
+    // 応答の translations を画面上の論文オブジェクトへ入れる（シートは読み直さない。選択・絞り込み・保存済み照合を保つため）。
+    // 中断・上限到達・エラーで止まっても、それまでのバッチの訳はシートと画面に残る（もう一度押すと続きから翻訳する）
+    function executeTranslateSearchResults() {
+      const startPapers = appState.currentSearchResults;
+      const targets = window.buildSearchTranslationTargets(
+        startPapers,
+        getVisibleSearchIndices(),
+      );
+      if (targets.length === 0) {
+        window.showToast(
+          "info",
+          "翻訳対象なし",
+          "翻訳対象のアブストラクトがありません（現在の絞り込み条件に一致する論文はすべて翻訳済みか、アブストラクトがありません）。",
+        );
+        updateTranslateSearchButtonState();
+        return;
+      }
+      const startSearchId = appState.currentSearchId || "";
+
+      const job = window.beginExclusiveJob({
+        key: "translateSearchResultsJob",
+        label: "検索結果の翻訳",
+        status: `${targets.length} 件のアブストラクトを翻訳中...`,
+      });
+      if (!job) return;
+      translateSearchJob = job;
+      updateTranslateSearchButtonState();
+      job.update({
+        cancelNote:
+          "中断を受け付けました。現在のバッチの翻訳と保存が終わったら停止します（翻訳済みの分は保存されます）...",
+      });
+
+      // ジョブを解放してボタンの状態を戻す（finish は 2 回目以降は何もしない）
+      const releaseJob = function () {
+        job.finish({ type: "silent" });
+        if (translateSearchJob === job) translateSearchJob = null;
+        updateTranslateSearchButtonState();
+      };
+
+      let stats = null;
+      let quotaExceeded = false;
+
+      // 訳が届いた論文のカード抜粋と詳細モーダルを、その場で更新する（一覧全体は描き直さない）
+      const reflectTranslations = function (translations) {
+        // 同じタブでは排他ジョブのため差し替わらないが、念のため開始時と同じ検索結果のときだけ反映する
+        if (appState.currentSearchResults !== startPapers) return;
+        const appliedIndices = window.applySearchResultTranslations(
+          startPapers,
+          translations,
+        );
+        appliedIndices.forEach(function (index) {
+          const paper = startPapers[index];
+          if (resultsPreviewDiv) {
+            // 絞り込みで隠れている・まだ描画していないカードは無い（後から描画するときに訳を読む）
+            const card = resultsPreviewDiv.querySelector(
+              `.paper-item[data-paper-no="${index + 1}"]`,
+            );
+            if (card) window.updatePaperCardAbstract(card, paper);
+          }
+          window.refreshPaperModalTranslation(paper);
+        });
+      };
+
+      const controller = window.callServerInChunks(
+        "translateSearchOutputAbstractsChunk",
+        targets,
+        {
+          job: job,
+          operation: "検索結果の翻訳",
+          chunkSize: 12,
+          buildParams: function (chunkItems) {
+            return { targets: chunkItems, expectedSearchId: startSearchId };
+          },
+          formatProgress: window.formatTranslationProgressText,
+          suppressErrorNotice: function (_msg, summary) {
+            const errData =
+              summary && summary.errorResponse && summary.errorResponse.data
+                ? summary.errorResponse.data
+                : null;
+            return !!(
+              errData &&
+              ((errData.quotaExceeded && !errData.writeFailed) ||
+                errData.searchChanged)
+            );
+          },
+          onChunkSuccess: function (chunkResponse) {
+            const chunkData = chunkResponse && chunkResponse.data;
+            stats = window.mergeTranslationChunkStats(stats, chunkData);
+            reflectTranslations(chunkData && chunkData.translations);
+            updateTranslateSearchButtonState();
+            if (chunkData && chunkData.quotaExceeded) {
+              quotaExceeded = true;
+              // 残りチャンクを送らずに即座に打ち切る（翻訳済みの分はすでにサーバー側で保存済み）
+              return false;
+            }
+          },
+          onComplete: function (summary) {
+            // 親ジョブ配下のため、完了・中断・上限到達の通知と finish はここで行う（通常エラーのトーストは表示済み）。
+            // searchChanged で止まったときは、別タブの再検索でシートが書き換わっているため、
+            // 汎用エラーとサマリー通知を抑えて専用に 1 回だけ案内する
+            releaseJob();
+            const errData =
+              summary && summary.errorResponse && summary.errorResponse.data
+                ? summary.errorResponse.data
+                : null;
+            if (errData && errData.searchChanged) {
+              const changedMsg =
+                (summary.errorResponse && summary.errorResponse.message) ||
+                summary.error ||
+                "検索結果が別の操作で更新されたため、翻訳を中止しました。検索結果を読み込み直してから、もう一度お試しください。";
+              window.updateStatus(changedMsg, "error");
+              window.showToast(
+                "error",
+                "検索結果が更新されました",
+                changedMsg,
+                10000,
+              );
+              return;
+            }
+            const writeFailed = !!(errData && errData.writeFailed);
+            if (errData && errData.quotaExceeded && !writeFailed) {
+              quotaExceeded = true;
+            }
+            const failed = !!summary.error && !quotaExceeded;
+            const result = window.buildTranslationSummary(stats, {
+              targetCount: targets.length,
+              processedCount: summary.completedCount,
+              cancelled: summary.cancelled,
+              failed: failed,
+              quotaExceeded: quotaExceeded,
+              retryLabel: "アブストラクト翻訳",
+              savedSuffix: "論文をデータベースに保存すると、訳も一緒に引き継がれます。",
+            });
+            const translatedCount = stats ? stats.translatedCount : 0;
+            window.updateStatus(result.message, result.type);
+            if (quotaExceeded) {
+              window.showToast(result.type, result.title, result.message, 10000, {
+                place: "results",
+              });
+            } else if (!failed || translatedCount > 0) {
+              window.showToast(
+                failed ? "warning" : result.type,
+                failed ? "翻訳済みの分は保存済み" : result.title,
+                result.message,
+                result.type === "success" ? 5000 : 10000,
+                { place: "results" },
+              );
+            }
+          },
+        },
+      );
+      // 同期エラーで開始できなかった場合は onComplete が呼ばれないため、ここでジョブを解放する
+      if (!controller) {
+        releaseJob();
+      }
+    }
+
+    /**
+     * 詳細モーダルでの 1 件対訳が PubMed_Output へ保存されたときに、一覧側の論文データ・カード抜粋・翻訳ボタン件数を同期する
+     * @param {Array<object>} sourcePapers - 翻訳開始時の appState.currentSearchResults
+     * @param {number} index - 一覧内の添字（0 始まり）
+     * @param {string} translatedText - 保存された日本語訳
+     */
+    function applySingleSearchPaperTranslation(
+      sourcePapers,
+      index,
+      translatedText,
+    ) {
+      if (sourcePapers !== appState.currentSearchResults) return;
+      const paper = sourcePapers && sourcePapers[index];
+      if (!paper || typeof translatedText !== "string" || !translatedText.trim()) {
+        return;
+      }
+      paper.PM_AbstractJa = translatedText;
+      if (resultsPreviewDiv) {
+        const card = resultsPreviewDiv.querySelector(
+          `.paper-item[data-paper-no="${index + 1}"]`,
+        );
+        if (card) window.updatePaperCardAbstract(card, paper);
+      }
+      updateTranslateSearchButtonState();
+    }
+    window.applySingleSearchPaperTranslation = applySingleSearchPaperTranslation; // html_js_paper_modal からも呼ぶ
+
+    if (translateSearchResultsBtn) {
+      translateSearchResultsBtn.addEventListener(
+        "click",
+        executeTranslateSearchResults,
+      );
+    }
+
+    // --- データベース保存実行（誤保存防止ガード 3: 撤回論文確認モーダル対応） ---
+    // 確認中の保存対象 { nos, papers }。番号は検索結果の中の位置なので、確認を始めた時点の検索結果（papers）も控える
+    let pendingSave = null;
+
+    function executeSavePapersToDatabase(papersToSave) {
+      const databaseSheet = databaseSheetInput
+        ? databaseSheetInput.value.trim()
+        : "";
+      if (!databaseSheet) {
+        window.showToast(
+          "error",
+          "保存先が未選択です",
+          "保存先のデータベースシートを選択してください。",
+        );
+        if (databaseSheetInput) databaseSheetInput.focus();
+        return;
+      }
+      if (!Array.isArray(papersToSave) || papersToSave.length === 0) {
+        window.showToast(
+          "error",
+          "選択なし",
+          "保存対象の論文が選択されていません。",
+        );
+        return;
+      }
+
+      const saveKeyword = window.resolveSaveSearchWord({
+        origin: currentSearchOrigin || "search",
+        originLabel: currentSearchOriginLabel || "",
+        formattedLastQuery: lastSearchParams
+          ? window.formatSearchQuery(lastSearchParams)
+          : "",
+        // キーワードなしで検索した結果に、取得後に入力した無関係な語を付けない（検索時の条件が不明なときだけ補う）
+        formattedFormQuery: lastSearchParams
+          ? ""
+          : window.formatSearchQuery(window.collectSearchParams()),
+      });
+      const expectedPmids = papersToSave.map((no) => {
+        const paper = appState.currentSearchResults[parseInt(no, 10) - 1];
+        return paper && paper.PMID ? String(paper.PMID) : "";
+      });
+
+      window.callServer(
+        "saveToDatabaseSheet",
+        {
+          databaseSheet: databaseSheet,
+          selectedPapers: papersToSave,
+          expectedPmids: expectedPmids,
+          keyword: saveKeyword,
+          searchId: appState.currentSearchId || "",
+        },
+        {
+          operation: "データベース保存",
+          lockKey: "saveToDatabaseSheet",
+          exclusive: true,
+          status: `選択した ${papersToSave.length} 件をデータベースに保存中...`,
+          onSuccess: function (response) {
+            const savedCount =
+              response.data && response.data.savedCount
+                ? response.data.savedCount
+                : 0;
+            const confirmedPmids =
+              response.data && Array.isArray(response.data.savedPmids)
+                ? response.data.savedPmids
+                : expectedPmids.filter(Boolean);
+            if (
+              databaseSheetInput &&
+              databaseSheetInput.value.trim() === databaseSheet &&
+              confirmedPmids.length > 0
+            ) {
+              confirmedPmids.forEach((id) =>
+                savedSearchPmids.add(String(id)),
+              );
+              // 保存済みバッジの更新で、展開していた一覧が 50 件へ閉じないようにする
+              displaySearchResults(appState.currentSearchResults, {
+                keepRenderLimit: true,
+              });
+            }
+            notifyDone(
+              "保存完了",
+              "論文がデータベースに保存されました。",
+              `${savedCount}件の論文が「${databaseSheet}」シートに保存されました。`,
+              response.message,
+              {
+                place: "database",
+                sheet: databaseSheet,
+                reload: true,
+                label: "保存先を見る",
+              },
+            );
+          },
+        },
+      );
+    }
+
+    function closeRetractedSaveModal() {
+      pendingSave = null;
+      if (retractedSaveModal) retractedSaveModal.classList.remove("show");
+    }
+
+    /**
+     * 確認モーダルを閉じ、確認中だった保存対象の番号を返す。
+     * - 確認している間に検索が完了して検索結果が差し替わっていたら、同じ番号が別の論文を指すので保存しない
+     *   （照合用の PMID も差し替え後の結果から作られ、サーバーの照合では見つけられない）
+     * - 別の排他ジョブの実行中は、モーダルも選択もそのまま残して待ってもらう
+     * @returns {Array<number>|null} 保存を続けられなければ null（案内は表示済み）
+     */
+    function takePendingSaveNos() {
+      const pending = pendingSave;
+      if (pending && pending.papers !== appState.currentSearchResults) {
+        closeRetractedSaveModal();
+        window.showToast(
+          "warning",
+          "保存を中止しました",
+          "確認している間に検索結果が更新されました。保存する論文の選択を確かめて、もう一度保存してください。",
+          8000,
+        );
+        return null;
+      }
+      if (window.notifyIfExclusiveJobBusy()) return null;
+      closeRetractedSaveModal();
+      return pending ? pending.nos : null;
+    }
+
+    if (closeRetractedSaveModalBtn) {
+      closeRetractedSaveModalBtn.addEventListener("click", closeRetractedSaveModal);
+    }
+    if (cancelRetractedSaveButton) {
+      cancelRetractedSaveButton.addEventListener("click", closeRetractedSaveModal);
+    }
+    // 背景クリックや Esc（html_js_main）で閉じたときの pendingSave は残してよい。使うのはこのモーダルのボタンだけで、
+    // 次に開くときに必ず上書きする（ここで消すと、背景へのドラッグで閉じなかったときに保存対象だけが失われる）
+    if (saveWithoutRetractedButton) {
+      saveWithoutRetractedButton.addEventListener("click", function () {
+        const pendingNos = takePendingSaveNos();
+        if (!pendingNos) return;
+        const list = appState.currentSearchResults || [];
+        const safeNos = pendingNos.filter(function (no) {
+          const p = list[no - 1];
+          const st = String((p && p.PM_RetractionStatus) || "")
+            .trim()
+            .toLowerCase();
+          if (st === "retracted") {
+            appState.selectedPaperNos.delete(no);
+            return false;
+          }
+          return true;
+        });
+        displaySearchResults(list, { keepRenderLimit: true });
+        if (safeNos.length === 0) {
+          window.showToast(
+            "info",
+            "保存キャンセル",
+            "撤回済み論文を除外した結果、保存対象が 0 件になりました。",
+          );
+          return;
+        }
+        executeSavePapersToDatabase(safeNos);
+      });
+    }
+    if (confirmSaveWithRetractedButton) {
+      confirmSaveWithRetractedButton.addEventListener("click", function () {
+        const nos = takePendingSaveNos();
+        if (nos) executeSavePapersToDatabase(nos);
+      });
+    }
+
+    if (mobileSaveButton && saveButton) {
+      mobileSaveButton.addEventListener("click", function () {
+        saveButton.click();
+      });
+    }
+    if (saveButton) {
+      saveButton.addEventListener("click", function () {
+        const databaseSheet = databaseSheetInput
+          ? databaseSheetInput.value.trim()
+          : "";
+        if (!databaseSheet) {
+          window.showToast(
+            "error",
+            "保存先が未選択です",
+            "保存先のデータベースシートを選択してください。",
+          );
+          if (databaseSheetInput) databaseSheetInput.focus();
+          return;
+        }
+        const summary = window.computeSaveSelectionSummary(
+          appState.currentSearchResults,
+          appState.selectedPaperNos,
+          searchFilteredIndices,
+        );
+        if (!summary.canSave) {
+          window.showToast(
+            "info",
+            "選択なし",
+            "保存する論文にチェックを入れてください。",
+          );
+          return;
+        }
+
+        // 誤保存防止ガード 3: 選択中に撤回済み論文があれば確認モーダルを挟む
+        if (summary.retractedSelectedCount > 0 && retractedSaveModal) {
+          pendingSave = {
+            nos: summary.selectedNos.slice(),
+            papers: appState.currentSearchResults,
+          };
+          if (retractedSaveMessageEl) {
+            retractedSaveMessageEl.textContent = `選択中の ${summary.totalSelected} 件のうち、撤回済み（Retracted）論文が ${summary.retractedSelectedCount} 件含まれています。このままデータベースへ保存しますか？`;
+          }
+          if (saveWithoutRetractedButton) {
+            const safeCount =
+              summary.totalSelected - summary.retractedSelectedCount;
+            saveWithoutRetractedButton.style.display =
+              safeCount > 0 ? "inline-flex" : "none";
+          }
+          retractedSaveModal.classList.add("show");
+          return;
+        }
+
+        executeSavePapersToDatabase(summary.selectedNos);
+      });
+    }
+
+    /**
+     * eLink 芋づる式探索の取得結果を検索結果プレビューへ反映する
+     * @param {object} data - サーバー応答の data
+     * @param {string} requestedDb - リクエスト時に指定した対象 DB シート名
+     * @param {string} responseMessage - サーバー応答の補足メッセージ
+     */
+    function applyDirectPmidFlowResult(data, requestedDb, responseMessage) {
+      const papers = Array.isArray(data && data.papers) ? data.papers : [];
+      const origin = data.origin;
+      const originLabel = (data && data.originLabel) || "";
+      const originMeta = window.getSearchOriginMeta(origin);
+
+      // 0 件時は既存の検索結果やモーダルを破壊せず、結果なしメッセージのみ通知する
+      if (papers.length === 0) {
+        const emptyMsg =
+          responseMessage || `${originMeta.label}の該当論文は見つかりませんでした。`;
+        window.updateStatus(emptyMsg, "info");
+        window.showToast("info", "該当論文なし", emptyMsg, 7000);
+        return;
+      }
+
+      // 処理中に別ページへ移動していても強制遷移・強制スクロールはしない（裏で結果だけ反映して完了トーストで案内する）
+      const onSearchPage = window.isPageActive("pubmed-search");
+      closeSearchPaperModalBeforeReplace();
+
+      // 作業中の検索式ワークベンチは消さず、検索結果プレビューのみをクリーン化する
+      window.resetSearchResultsUI();
+
+      // 保存先 DB シートが未選択で、呼び出し元から DB シートが引き継がれた場合は反映する
+      if (
+        databaseSheetInput &&
+        !databaseSheetInput.value.trim() &&
+        requestedDb
+      ) {
+        const exists = Array.from(databaseSheetInput.options).some(
+          (opt) => opt.value === requestedDb,
+        );
+        if (exists) databaseSheetInput.value = requestedDb;
+      }
+
+      if (resultsSection) window.revealSection(resultsSection);
+      appState.currentSearchResults = papers;
+      appState.currentSearchId = (data && data.searchId) || "";
+      currentSearchOrigin = origin;
+      currentSearchOriginLabel = originLabel;
+      lastSearchParams = null;
+      window.updateCachedResultsBadge(papers.length);
+
+      updateResultsOriginBanner(
+        origin,
+        originLabel,
+        data && data.missingPmids,
+      );
+      updateResultsOmittedBanner(
+        typeof data.totalCount === "number" ? data.totalCount : papers.length,
+        typeof data.omittedCount === "number" ? data.omittedCount : 0,
+        "",
+        origin,
+      );
+
+      const currentSelectedDb = databaseSheetInput
+        ? databaseSheetInput.value.trim()
+        : "";
+      if (currentSelectedDb && currentSelectedDb === (requestedDb || "")) {
+        setSavedSearchPmids(data.savedPmids || []);
+        displaySearchResults(papers);
+      } else {
+        setSavedSearchPmids([]);
+        displaySearchResults(papers);
+        if (currentSelectedDb) {
+          refreshSavedPmidsForSelectedSheet();
+        }
+      }
+
+      if (resultsSection && onSearchPage) {
+        resultsSection.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+
+      notifyDone(
+        `${originMeta.badgeLabel}完了`,
+        `${originLabel || originMeta.label}の論文 ${papers.length} 件を取得しました。`,
+        `${papers.length}件の論文を検索結果プレビューに表示しました。` +
+          buildBackgroundResultHint(),
+        responseMessage || "",
+        { place: "results" },
+      );
+    }
+    window.applyDirectPmidFlowResult = applyDirectPmidFlowResult; // html_js_search_pipeline からも呼ぶ
+  }); // End of DOMContentLoaded
+  })();
+</script>

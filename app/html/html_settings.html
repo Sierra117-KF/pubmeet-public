@@ -1,0 +1,183 @@
+<!-- システム設定ページ -->
+<div class="page" id="settings">
+  <div class="page-header">
+    <h2><i class="fas fa-cog"></i> システム設定</h2>
+    <p class="page-subtitle">
+      Gemini / NCBI の API キーや、PubMed 検索式の生成・調整に使用するモデルを設定します。
+    </p>
+  </div>
+
+  <div class="section">
+    <div class="settings-section">
+      <h3><i class="fas fa-key"></i> APIキー設定</h3>
+      <form id="api-keys-form">
+        <div class="form-group">
+          <div class="api-key-label-row">
+            <label for="gemini-api-key">Gemini API キー</label>
+            <div class="api-key-label-actions">
+              <span
+                class="api-key-status-badge is-unknown"
+                id="gemini-api-key-status"
+              >
+                確認中...
+              </span>
+              <button
+                type="button"
+                class="btn btn-ghost-danger btn-sm"
+                id="deleteGeminiApiKeyButton"
+                aria-label="保存済みの Gemini API キーを削除"
+                hidden
+              >
+                <i class="fas fa-trash-alt" aria-hidden="true"></i>
+                削除
+              </button>
+            </div>
+          </div>
+          <input
+            type="password"
+            id="gemini-api-key"
+            class="form-control"
+            placeholder="新しいGemini APIキーを入力（推奨）"
+            autocomplete="off"
+          />
+          <p class="form-text-description api-key-get-link">
+            <a
+              href="https://aistudio.google.com/welcome"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Google AI Studio で Gemini API キーを取得
+              <i class="fas fa-external-link-alt" aria-hidden="true"></i>
+            </a>
+          </p>
+          <p class="form-text-description">
+            アプリ内での検索式の作成と「Geminiで絞る」などの調整（検索ページで鍵アイコンの付いたボタン）に使います。未設定でも「チャットAIで作成」で検索できます。
+          </p>
+        </div>
+
+        <div class="form-group">
+          <div class="api-key-label-row">
+            <label for="ncbi-api-key">NCBI API キー</label>
+            <div class="api-key-label-actions">
+              <span
+                class="api-key-status-badge is-unknown"
+                id="ncbi-api-key-status"
+              >
+                確認中...
+              </span>
+              <button
+                type="button"
+                class="btn btn-ghost-danger btn-sm"
+                id="deleteNcbiApiKeyButton"
+                aria-label="保存済みの NCBI API キーを削除"
+                hidden
+              >
+                <i class="fas fa-trash-alt" aria-hidden="true"></i>
+                削除
+              </button>
+            </div>
+          </div>
+          <input
+            type="password"
+            id="ncbi-api-key"
+            class="form-control"
+            placeholder="新しいNCBI APIキーを入力（推奨）"
+            autocomplete="off"
+          />
+          <p class="form-text-description api-key-get-link">
+            <a
+              href="https://account.ncbi.nlm.nih.gov/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              NCBI アカウントで NCBI API キーを取得
+              <i class="fas fa-external-link-alt" aria-hidden="true"></i>
+            </a>
+          </p>
+          <p class="form-text-description">
+            未設定でも PubMed は検索できますが、設定を強く推奨します。キーが無い場合は Google Apps Script の共有 IP アドレスから送信されるため、アクセス上限超過（HTTP 429）のエラーが発生しやすくなります（無料で取得でき、設定すると安定します）。
+          </p>
+        </div>
+
+        <button type="submit" class="btn btn-primary" id="saveApiKeysButton">
+          <i class="fas fa-key"></i>
+          APIキーを保存
+        </button>
+      </form>
+    </div>
+
+    <div class="settings-section">
+      <h3><i class="fas fa-sliders-h"></i> Geminiモデル設定（検索式生成・調整用）</h3>
+      <p class="form-text-description settings-model-note">
+        Gemini API は PubMed の中核検索式の生成および対話的調整（絞る・広げる等）に使用します。
+      </p>
+      <div class="form-row">
+        <div class="form-group">
+          <label for="search-formula-model">検索式生成・調整用モデル</label>
+          <select id="search-formula-model" class="form-control">
+            <!-- モデルリストはJSで動的に生成 -->
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="search-formula-effort"
+            >Reasoning effort（思考レベル）</label
+          >
+          <select id="search-formula-effort" class="form-control">
+            <!-- 選択中モデルが対応するeffortをJSで動的に生成 -->
+          </select>
+        </div>
+      </div>
+      <button type="button" class="btn btn-primary" id="saveModelsButton">
+        <i class="fas fa-save"></i>
+        モデル設定を保存
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- API キー削除確認モーダル -->
+<div
+  class="modal"
+  id="deleteApiKeyModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="delete-api-key-modal-title"
+>
+  <div class="modal-content modal-content-sm">
+    <div class="modal-header">
+      <h3 id="delete-api-key-modal-title">
+        <i
+          class="fas fa-trash-alt modal-title-icon modal-title-icon--danger"
+          aria-hidden="true"
+        ></i>
+        APIキーの削除
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeDeleteApiKeyModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p>
+        保存済みの <strong id="delete-api-key-name">API キー</strong> を削除しますか？
+      </p>
+      <p class="modal-warning-text">
+        <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+        削除したキーは元に戻せません。もう一度使うときは、キーを入力して保存し直してください。
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-outline" id="cancelDeleteApiKeyButton">
+        キャンセル
+      </button>
+      <button type="button" class="btn btn-danger" id="confirmDeleteApiKeyButton">
+        <i class="fas fa-trash-alt" aria-hidden="true"></i>
+        削除する
+      </button>
+    </div>
+  </div>
+</div>

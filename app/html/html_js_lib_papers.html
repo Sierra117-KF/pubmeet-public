@@ -1,0 +1,780 @@
+<script>
+  // ============================================================
+  // html_js_lib_papers.html
+  // 責務: 論文一覧の絞り込み・並べ替え（検索結果と DB 一覧で共通）、PMID・DOI の取り出し、
+  //       引用整形（RIS / BibTeX / Vancouver）と引用書誌のマージ
+  //
+  // - html_js_lib_* は DOM に一切依存しない純粋関数群。html_index.html で html_js_state・html_js_main より前に
+  //   core → papers → search → export の順に include する（読み込み時に他ファイルの関数は呼ばない）
+  // - tools/tests/harness.mjs の loadFrontendLib() が html_index.html の include 順で
+  //   軽量なモック window 上の vm に読み込み、単体テストする（DOM API を参照しないこと）
+  // - ファイル全体を IIFE で包み、非公開の定数・関数はファイル内に閉じる。
+  //   他ファイルから使うものだけを window.xxx に置く（字下げはファイル全体の IIFE の分は増やさない）
+  // ============================================================
+  (function () {
+
+  // ============================================================
+  // 論文フィルタ・ソート・引用エクスポート（RIS / BibTeX / Vancouver）
+  // ============================================================
+
+  /** 研究デザインフィルタの選択肢（優先度順＋未分類） */
+  window.PUBLICATION_TYPE_OPTIONS = [
+    "Meta-Analysis",
+    "Systematic Review",
+    "RCT",
+    "Clinical Trial",
+    "Observational",
+    "Guideline",
+    "Review",
+    "Case Report",
+    "Preprint",
+    "未分類 / 一般論文",
+  ];
+
+  /**
+   * 選択中の論文のうち、今の絞り込みで一覧に出ていないものの件数を数える
+   * @param {Set<number>|Array<number>} selectedIndices - 選択中の添字
+   * @param {Array<number>} visibleIndices - 絞り込みに一致する添字（段階描画でまだ描いていないものも含む）
+   * @returns {number}
+   */
+  window.countHiddenSelection = function (selectedIndices, visibleIndices) {
+    const visible = new Set(Array.isArray(visibleIndices) ? visibleIndices : []);
+    return Array.from(selectedIndices || []).filter(function (idx) {
+      return !visible.has(idx);
+    }).length;
+  };
+
+  /**
+   * PubMed URL から PMID を抽出する（DOM 非依存・クライアント共通）
+   * @param {any} url
+   * @returns {string}
+   */
+  window.extractPmidFromUrlClient = function (url) {
+    const m = String(url || "").match(/pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)/i);
+    return m ? m[1] : "";
+  };
+
+  /**
+   * DOI URL から DOI を抽出する
+   * @param {any} url
+   * @returns {string}
+   */
+  window.extractDoiFromUrlClient = function (url) {
+    const m = String(url || "").match(/^https?:\/\/(?:dx\.)?doi\.org\/(.+)$/i);
+    return m ? m[1].trim() : "";
+  };
+
+  /**
+   * 論文オブジェクトから PMID を取得する（PMID プロパティ優先、無ければ PubMed URL から抽出）
+   * @param {object} paper
+   * @returns {string}
+   */
+  window.getPaperPmid = function (paper) {
+    if (!paper || typeof paper !== "object") return "";
+    if (paper.PMID && /^\d+$/.test(String(paper.PMID).trim())) {
+      return String(paper.PMID).trim();
+    }
+    return window.extractPmidFromUrlClient(paper["PubMed URL"]);
+  };
+
+  /**
+   * 論文オブジェクトが一覧のどこにあるかを探す
+   * シートの再読み込みで論文オブジェクトは作り直されるので、同じオブジェクトが無ければ PMID と No.（No. が変わっていれば
+   * PMID だけ）で、PMID の無い論文は No. とタイトルで探す。
+   * @param {Array<object>} papers
+   * @param {object} paper
+   * @returns {number} 0 始まりの添字。見つからなければ -1
+   */
+  window.findPaperIndex = function (papers, paper) {
+    const list = Array.isArray(papers) ? papers : [];
+    if (!paper) return -1;
+    const sameObjectIndex = list.indexOf(paper);
+    if (sameObjectIndex !== -1) return sameObjectIndex;
+
+    const toText = function (value) {
+      return String(value === null || value === undefined ? "" : value).trim();
+    };
+    const pmid = window.getPaperPmid(paper);
+    const hasSameNo = function (p) {
+      return toText(p.No) === toText(paper.No);
+    };
+    if (!pmid) {
+      const title = toText(paper.Title);
+      return list.findIndex(function (p) {
+        return p && !window.getPaperPmid(p) && hasSameNo(p) && toText(p.Title) === title;
+      });
+    }
+    const hasSamePmid = function (p) {
+      return window.getPaperPmid(p) === pmid;
+    };
+    const exactIndex = list.findIndex(function (p) {
+      return hasSamePmid(p) && hasSameNo(p);
+    });
+    return exactIndex !== -1 ? exactIndex : list.findIndex(hasSamePmid);
+  };
+
+  /**
+   * 論文配列を複合条件で絞り込み＆ソートし、元配列の 0 始まり添字配列を返す
+   * 検索結果プレビュー・データベース画面の双方で共通利用する。
+   *
+   * @param {Array<object>} papers
+   * @param {object} [criteria]
+   * @param {string} [criteria.query] - スペース区切り AND 横断検索（タイトル・著者・ジャーナル・アブストラクト・SearchKeyword）
+   * @param {number|string|null} [criteria.yearFrom] - 発行年下限
+   * @param {number|string|null} [criteria.yearTo] - 発行年上限
+   * @param {string} [criteria.pubType] - 研究デザイン区分（空なら全件）
+   * @param {boolean} [criteria.pmcOnly] - PMC 全文ありのみ
+   * @param {boolean} [criteria.untranslatedOnly] - 未翻訳アブストラクトのみ
+   * @param {string} [criteria.retractionFilter] - "" | "flagged" | "retracted" | "unverified" | "hide_retracted"
+   * @param {boolean} [criteria.unsavedOnly] - 未保存のみ（savedPmidSet と併用）
+   * @param {Set<string>|Array<string>} [criteria.savedPmids] - 保存済み PMID 集合
+   * @param {boolean} [criteria.selectedOnly] - 保存選択済みのみ表示（selectedNos と併用）
+   * @param {Set<number|string>|Array<number|string>} [criteria.selectedNos] - 保存選択済み論文番号（1 始まり）集合
+   * @param {string} [criteria.sortBy="no_asc"] - "no_asc" | "no_desc" | "year_desc" | "year_asc" | "journal_asc"
+   * @param {string} [criteria.timeZone] - 年正規化に使うタイムゾーン（省略時はローカル）
+   * @returns {Array<number>}
+   */
+  window.filterAndSortPapers = function (papers, criteria) {
+    const list = Array.isArray(papers) ? papers : [];
+    const c = criteria || {};
+    const queryTerms = String(c.query || "")
+      .trim()
+      .toLowerCase()
+      .split(/[\s\u3000]+/)
+      .filter(Boolean);
+
+    const parseYearBound = function (val) {
+      if (val === null || val === undefined || String(val).trim() === "") {
+        return null;
+      }
+      const n = parseInt(String(val).trim(), 10);
+      return !isNaN(n) && n >= 1000 && n <= 9999 ? n : null;
+    };
+    const yearFrom = parseYearBound(c.yearFrom);
+    const yearTo = parseYearBound(c.yearTo);
+    const pubType = String(c.pubType || "").trim();
+    const pmcOnly = Boolean(c.pmcOnly);
+    const untranslatedOnly = Boolean(c.untranslatedOnly);
+    const retractionFilter = String(c.retractionFilter || "").trim();
+    const unsavedOnly = Boolean(c.unsavedOnly);
+    const savedSet =
+      c.savedPmids && typeof c.savedPmids.forEach === "function"
+        ? (function () {
+            const s = new Set();
+            c.savedPmids.forEach(function (v) {
+              s.add(String(v));
+            });
+            return s;
+          })()
+        : null;
+    const selectedOnly = Boolean(c.selectedOnly);
+    const selectedNoSet =
+      c.selectedNos && typeof c.selectedNos.forEach === "function"
+        ? (function () {
+            const s = new Set();
+            c.selectedNos.forEach(function (v) {
+              const n = parseInt(v, 10);
+              if (!isNaN(n) && n > 0) s.add(n);
+            });
+            return s;
+          })()
+        : null;
+    const timeZone = c.timeZone;
+
+    const matched = [];
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i] || {};
+
+      if (selectedOnly && selectedNoSet) {
+        if (!selectedNoSet.has(i + 1)) continue;
+      }
+
+      if (pmcOnly) {
+        const pmcUrl = String(p["PMC URL"] || "").trim();
+        if (!/^https?:\/\//i.test(pmcUrl)) continue;
+      }
+
+      if (untranslatedOnly) {
+        if (!window.needsAbstractTranslation(p.Abstract, p.PM_AbstractJa)) {
+          continue;
+        }
+      }
+
+      if (unsavedOnly && savedSet) {
+        const pmid = window.getPaperPmid(p);
+        if (pmid && savedSet.has(pmid)) continue;
+      }
+
+      if (retractionFilter) {
+        const state = window.resolveRetractionDisplayState(
+          p.PM_RetractionStatus,
+          p.PM_RetractionCheckedAt,
+        );
+        if (retractionFilter === "flagged") {
+          if (
+            state !== "retracted" &&
+            state !== "concern" &&
+            state !== "retraction_notice"
+          ) {
+            continue;
+          }
+        } else if (retractionFilter === "retracted") {
+          if (state !== "retracted") continue;
+        } else if (retractionFilter === "unverified") {
+          if (state !== "unverified") continue;
+        } else if (retractionFilter === "hide_retracted") {
+          if (state === "retracted") continue;
+        }
+      }
+
+      if (pubType) {
+        const categories = window.classifyPublicationTypes(p.PM_PubTypes);
+        if (categories.indexOf(pubType) === -1) continue;
+      }
+
+      const normYear = window.normalizePublicationYear(
+        p["Publication Year"],
+        timeZone,
+      );
+      if (yearFrom !== null && (normYear === null || normYear < yearFrom)) {
+        continue;
+      }
+      if (yearTo !== null && (normYear === null || normYear > yearTo)) {
+        continue;
+      }
+
+      if (queryTerms.length > 0) {
+        const haystack = [
+          p.Title,
+          p.Authors,
+          p.Journal,
+          window.normalizeDisplayAbstract(p.Abstract),
+          window.normalizeDisplayAbstract(p.PM_AbstractJa),
+          p.SearchKeyword,
+        ]
+          .map(function (v) {
+            return String(v || "").toLowerCase();
+          })
+          .join(" ");
+        let allHit = true;
+        for (let k = 0; k < queryTerms.length; k++) {
+          if (haystack.indexOf(queryTerms[k]) === -1) {
+            allHit = false;
+            break;
+          }
+        }
+        if (!allHit) continue;
+      }
+
+      const rawNo = parseInt(p.No, 10);
+      const numNo = isNaN(rawNo) ? i + 1 : rawNo;
+      const rawJournal = String(p.Journal || "").trim();
+      const isPlaceholderJournal =
+        !rawJournal ||
+        rawJournal.toLowerCase() ===
+          String(
+            (window.appPlaceholders && window.appPlaceholders.JOURNAL) ||
+              "No Journal",
+          ).toLowerCase();
+
+      matched.push({
+        index: i,
+        no: numNo,
+        year: normYear,
+        journalSort: isPlaceholderJournal ? "" : rawJournal.toLowerCase(),
+      });
+    }
+
+    const sortBy = String(c.sortBy || "no_asc").trim();
+    matched.sort(function (a, b) {
+      if (sortBy === "no_desc") {
+        if (a.no !== b.no) return b.no - a.no;
+        return a.index - b.index;
+      }
+      if (sortBy === "year_desc" || sortBy === "year_asc") {
+        // 年不明（null）は昇順・降順にかかわらず常に末尾へ配置する
+        if (a.year === null && b.year === null) return a.no - b.no || a.index - b.index;
+        if (a.year === null) return 1;
+        if (b.year === null) return -1;
+        if (a.year !== b.year) {
+          return sortBy === "year_desc" ? b.year - a.year : a.year - b.year;
+        }
+        return a.no - b.no || a.index - b.index;
+      }
+      if (sortBy === "journal_asc") {
+        // ジャーナル不明は末尾へ配置する
+        if (!a.journalSort && !b.journalSort) return a.no - b.no || a.index - b.index;
+        if (!a.journalSort) return 1;
+        if (!b.journalSort) return -1;
+        const cmp = a.journalSort.localeCompare(b.journalSort);
+        if (cmp !== 0) return cmp;
+        // 同ジャーナル内は出版年新しい順 → No. 昇順
+        if (a.year !== b.year) {
+          if (a.year === null) return 1;
+          if (b.year === null) return -1;
+          return b.year - a.year;
+        }
+        return a.no - b.no || a.index - b.index;
+      }
+      // 既定: no_asc
+      if (a.no !== b.no) return a.no - b.no;
+      return a.index - b.index;
+    });
+
+    return matched.map(function (item) {
+      return item.index;
+    });
+  };
+
+  /**
+   * 1 行テキストへ正規化する（改行・連続空白を単一スペースにまとめる）
+   * @param {any} text
+   * @returns {string}
+   */
+  function normalizeSingleLineCitationText(text) {
+    return String(text || "").replace(/\s+/g, " ").trim();
+  }
+
+  /**
+   * シート上の論文データと eFetch 再取得書誌をマージする
+   * fetchedMeta が無い（PMID なしの手動登録行・eFetch 未返却行）場合はシート値からフォールバックする。
+   * @param {object} sheetPaper
+   * @param {object|null|undefined} fetchedMeta
+   * @returns {object}
+   */
+  window.mergePaperWithCitationMetadata = function (sheetPaper, fetchedMeta) {
+    const base = sheetPaper || {};
+    const pmid = window.getPaperPmid(base);
+    if (fetchedMeta && typeof fetchedMeta === "object") {
+      return Object.assign({}, base, fetchedMeta, {
+        PMID: fetchedMeta.PMID || pmid,
+        DOI:
+          fetchedMeta.DOI ||
+          base.DOI ||
+          window.extractDoiFromUrlClient(base["DOI URL"]),
+        citationFallback: false,
+      });
+    }
+    // すでに構造化著者を持つ場合（検索結果直後など）はフォールバック扱いしない
+    const hasStructured =
+      Array.isArray(base.StructuredAuthors) &&
+      base.StructuredAuthors.length > 0;
+    return Object.assign({}, base, {
+      PMID: pmid,
+      DOI: base.DOI || window.extractDoiFromUrlClient(base["DOI URL"]),
+      StructuredAuthors: hasStructured ? base.StructuredAuthors : [],
+      citationFallback: !hasStructured,
+    });
+  };
+
+  /**
+   * BibTeX の verbatim フィールド（doi / url）を安全化する
+   * biblatex 等は doi / url をそのままの文字列として扱うため、_ や % などの LaTeX エスケープは行わず、
+   * BibTeX の構文を壊す波括弧（{ / }）だけをパーセントエンコードする。
+   * @param {any} text
+   * @returns {string}
+   */
+  function sanitizeBibTeXVerbatimField(text) {
+    const str = normalizeSingleLineCitationText(text);
+    if (!str) return "";
+    return str.replace(/\{/g, "%7B").replace(/\}/g, "%7D");
+  }
+
+  /**
+   * BibTeX 文字列内の LaTeX 特殊文字（\ { } % & _ # $ ^ ~）を安全にエスケープする
+   * @param {any} text
+   * @returns {string}
+   */
+  window.escapeBibTeX = function (text) {
+    const str = normalizeSingleLineCitationText(text);
+    if (!str) return "";
+    return str.replace(/[\\{}%&_#$^~]/g, function (ch) {
+      switch (ch) {
+        case "\\":
+          return "\\textbackslash{}";
+        case "{":
+          return "\\{";
+        case "}":
+          return "\\}";
+        case "%":
+          return "\\%";
+        case "&":
+          return "\\&";
+        case "_":
+          return "\\_";
+        case "#":
+          return "\\#";
+        case "$":
+          return "\\$";
+        case "^":
+          return "\\textasciicircum{}";
+        case "~":
+          return "\\textasciitilde{}";
+        default:
+          return ch;
+      }
+    });
+  };
+
+  /**
+   * ASCII 英数字のみの小文字トークンを生成する（BibTeX 引用キーの安全化）
+   * @param {string} raw
+   * @returns {string}
+   */
+  function sanitizeBibTeXKeyToken(raw) {
+    const str = String(raw || "");
+    const normalized =
+      typeof str.normalize === "function" ? str.normalize("NFD") : str;
+    return normalized
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^A-Za-z0-9]+/g, "")
+      .toLowerCase();
+  }
+
+  /**
+   * 重複しない BibTeX 引用キーを生成する（例: smith2024_38123456）
+   * 団体著者の場合は団体名の先頭語から安全なキーを組み立てる。
+   * @param {object} paper
+   * @param {Set<string>} [usedKeysSet]
+   * @returns {string}
+   */
+  window.buildBibTeXKey = function (paper, usedKeysSet) {
+    const p = paper || {};
+    const used = usedKeysSet instanceof Set ? usedKeysSet : new Set();
+
+    let authorLead = "";
+    if (Array.isArray(p.StructuredAuthors) && p.StructuredAuthors.length > 0) {
+      const first = p.StructuredAuthors[0];
+      if (first && first.isCollective && first.collectiveName) {
+        const firstWord = String(first.collectiveName).trim().split(/\s+/)[0] || "";
+        authorLead = sanitizeBibTeXKeyToken(firstWord).slice(0, 16);
+      } else if (first && first.lastName) {
+        authorLead = sanitizeBibTeXKeyToken(first.lastName).slice(0, 16);
+      }
+    }
+    if (!authorLead && !window.isPlaceholderField(p.Authors, "AUTHORS")) {
+      const firstAuthor = String(p.Authors || "").split(",")[0] || "";
+      const firstWord = firstAuthor.trim().split(/\s+/)[0] || "";
+      authorLead = sanitizeBibTeXKeyToken(firstWord).slice(0, 16);
+    }
+    if (!authorLead) authorLead = "paper";
+
+    const year = window.normalizePublicationYear(p["Publication Year"]);
+    const yearPart = year ? String(year) : "nd";
+    const pmid = window.getPaperPmid(p);
+    const baseKey = pmid
+      ? `${authorLead}${yearPart}_${pmid}`
+      : `${authorLead}${yearPart}`;
+
+    let candidate = baseKey;
+    let suffix = 2;
+    while (used.has(candidate)) {
+      candidate = `${baseKey}_${suffix}`;
+      suffix++;
+    }
+    used.add(candidate);
+    return candidate;
+  };
+
+  /**
+   * 論文配列を RIS（.ris）形式テキストへ整形する（EndNote / Zotero / Mendeley / Rayyan 向け）
+   * 団体著者は「AU  - 団体名」として姓名分割せず出力する。
+   * @param {Array<object>} papers
+   * @returns {string}
+   */
+  window.formatPapersToRIS = function (papers) {
+    const list = Array.isArray(papers) ? papers : [];
+    const records = list.map(function (paper) {
+      const p = paper || {};
+      const lines = ["TY  - JOUR"];
+
+      const title = window.isPlaceholderField(p.Title, "TITLE")
+        ? ""
+        : normalizeSingleLineCitationText(p.Title);
+      if (title) lines.push(`TI  - ${title}`);
+
+      if (Array.isArray(p.StructuredAuthors) && p.StructuredAuthors.length > 0) {
+        p.StructuredAuthors.forEach(function (a) {
+          if (!a) return;
+          if (a.isCollective && a.collectiveName) {
+            lines.push(
+              `AU  - ${normalizeSingleLineCitationText(a.collectiveName)}`,
+            );
+          } else if (a.lastName) {
+            const last = normalizeSingleLineCitationText(a.lastName);
+            const given = normalizeSingleLineCitationText(
+              a.foreName || a.initials || "",
+            );
+            lines.push(given ? `AU  - ${last}, ${given}` : `AU  - ${last}`);
+          }
+        });
+      } else if (!window.isPlaceholderField(p.Authors, "AUTHORS")) {
+        String(p.Authors)
+          .split(",")
+          .map(function (s) {
+            return normalizeSingleLineCitationText(s);
+          })
+          .filter(Boolean)
+          .forEach(function (name) {
+            lines.push(`AU  - ${name}`);
+          });
+      }
+
+      const journalFull = window.isPlaceholderField(p.Journal, "JOURNAL")
+        ? ""
+        : normalizeSingleLineCitationText(p.Journal);
+      const journalAbbr = normalizeSingleLineCitationText(p.JournalAbbrev);
+      if (journalAbbr || journalFull) {
+        lines.push(`JO  - ${journalAbbr || journalFull}`);
+      }
+      if (journalFull) {
+        lines.push(`T2  - ${journalFull}`);
+      }
+
+      const year = window.normalizePublicationYear(p["Publication Year"]);
+      if (year) lines.push(`PY  - ${year}`);
+
+      const volume = normalizeSingleLineCitationText(p.Volume);
+      if (volume) lines.push(`VL  - ${volume}`);
+
+      const issue = normalizeSingleLineCitationText(p.Issue);
+      if (issue) lines.push(`IS  - ${issue}`);
+
+      const pages = normalizeSingleLineCitationText(p.Pages);
+      if (pages) {
+        const pageParts = pages.split(/[-–]/);
+        const sp = normalizeSingleLineCitationText(pageParts[0]);
+        const ep =
+          pageParts.length > 1
+            ? normalizeSingleLineCitationText(pageParts[pageParts.length - 1])
+            : "";
+        if (sp) lines.push(`SP  - ${sp}`);
+        if (ep && ep !== sp) lines.push(`EP  - ${ep}`);
+      }
+
+      const issn = normalizeSingleLineCitationText(p.ISSN);
+      if (issn) lines.push(`SN  - ${issn}`);
+
+      const doi = normalizeSingleLineCitationText(
+        p.DOI || window.extractDoiFromUrlClient(p["DOI URL"]),
+      );
+      if (doi) lines.push(`DO  - ${doi}`);
+
+      const pmid = window.getPaperPmid(p);
+      if (pmid) lines.push(`AN  - ${pmid}`);
+
+      // GAS がテンプレート文字列内の "//" をコメントとして除去するため、URL は通常の文字列で連結する
+      const pubmedUrl = normalizeSingleLineCitationText(
+        p["PubMed URL"] ||
+          (pmid ? "https://pubmed.ncbi.nlm.nih.gov/" + pmid : ""),
+      );
+      if (pubmedUrl) lines.push(`UR  - ${pubmedUrl}`);
+
+      const abs = normalizeSingleLineCitationText(
+        window.normalizeDisplayAbstract(p.Abstract),
+      );
+      if (abs) lines.push(`AB  - ${abs}`);
+
+      lines.push("ER  - ");
+      return lines.join("\n");
+    });
+
+    return records.join("\n\n");
+  };
+
+  /**
+   * 論文配列を BibTeX（.bib）形式テキストへ整形する
+   * - 団体著者は {{CollectiveName}} のように二重波括弧で保護し、姓名分割を防ぐ
+   * - LaTeX 特殊文字を escapeBibTeX() でエスケープし、引用キー重複も防止する
+   * @param {Array<object>} papers
+   * @returns {string}
+   */
+  window.formatPapersToBibTeX = function (papers) {
+    const list = Array.isArray(papers) ? papers : [];
+    const usedKeys = new Set();
+
+    const entries = list.map(function (paper) {
+      const p = paper || {};
+      const key = window.buildBibTeXKey(p, usedKeys);
+      const fields = [];
+
+      let authorStr = "";
+      if (Array.isArray(p.StructuredAuthors) && p.StructuredAuthors.length > 0) {
+        authorStr = p.StructuredAuthors.map(function (a) {
+          if (!a) return "";
+          if (a.isCollective && a.collectiveName) {
+            // 外側の author = {...} と合わせて二重波括弧 {{...}} になる
+            return `{${window.escapeBibTeX(a.collectiveName)}}`;
+          }
+          if (a.lastName) {
+            const last = window.escapeBibTeX(a.lastName);
+            const given = window.escapeBibTeX(a.foreName || a.initials || "");
+            return given ? `${last}, ${given}` : last;
+          }
+          return "";
+        })
+          .filter(Boolean)
+          .join(" and ");
+      } else if (!window.isPlaceholderField(p.Authors, "AUTHORS")) {
+        // PMID なしフォールバック時は姓名逆分解せず波括弧で保護する
+        authorStr = String(p.Authors)
+          .split(",")
+          .map(function (s) {
+            const cleaned = normalizeSingleLineCitationText(s);
+            return cleaned ? `{${window.escapeBibTeX(cleaned)}}` : "";
+          })
+          .filter(Boolean)
+          .join(" and ");
+      }
+      if (authorStr) fields.push(`  author = {${authorStr}}`);
+
+      const title = window.isPlaceholderField(p.Title, "TITLE")
+        ? ""
+        : window.escapeBibTeX(p.Title);
+      if (title) fields.push(`  title = {{${title}}}`);
+
+      const journal = window.isPlaceholderField(p.Journal, "JOURNAL")
+        ? ""
+        : window.escapeBibTeX(p.Journal);
+      if (journal) fields.push(`  journal = {${journal}}`);
+
+      const year = window.normalizePublicationYear(p["Publication Year"]);
+      if (year) fields.push(`  year = {${year}}`);
+
+      const volume = window.escapeBibTeX(p.Volume);
+      if (volume) fields.push(`  volume = {${volume}}`);
+
+      const issue = window.escapeBibTeX(p.Issue);
+      if (issue) fields.push(`  number = {${issue}}`);
+
+      const pages = window.escapeBibTeX(p.Pages);
+      if (pages) fields.push(`  pages = {${pages}}`);
+
+      const issn = window.escapeBibTeX(p.ISSN);
+      if (issn) fields.push(`  issn = {${issn}}`);
+
+      const doi = sanitizeBibTeXVerbatimField(
+        p.DOI || window.extractDoiFromUrlClient(p["DOI URL"]),
+      );
+      if (doi) fields.push(`  doi = {${doi}}`);
+
+      const pmid = window.getPaperPmid(p);
+      if (pmid) fields.push(`  pmid = {${pmid}}`);
+
+      // GAS がテンプレート文字列内の "//" をコメントとして除去するため、URL は通常の文字列で連結する
+      const pubmedUrl = sanitizeBibTeXVerbatimField(
+        p["PubMed URL"] ||
+          (pmid ? "https://pubmed.ncbi.nlm.nih.gov/" + pmid : ""),
+      );
+      if (pubmedUrl) fields.push(`  url = {${pubmedUrl}}`);
+
+      return `@article{${key},\n${fields.join(",\n")}\n}`;
+    });
+
+    return entries.join("\n\n");
+  };
+
+  /**
+   * 論文 1 件を Vancouver（ICMJE）形式の引用テキストへ整形する
+   * @param {object} paper
+   * @returns {string}
+   */
+  window.formatPaperToVancouver = function (paper) {
+    const p = paper || {};
+    const segments = [];
+
+    let formattedAuthors = [];
+    if (Array.isArray(p.StructuredAuthors) && p.StructuredAuthors.length > 0) {
+      formattedAuthors = p.StructuredAuthors.map(function (a) {
+        if (!a) return "";
+        if (a.isCollective && a.collectiveName) {
+          return normalizeSingleLineCitationText(a.collectiveName);
+        }
+        if (a.lastName) {
+          const last = normalizeSingleLineCitationText(a.lastName);
+          const init = normalizeSingleLineCitationText(
+            a.initials || a.foreName || "",
+          );
+          return init ? `${last} ${init}` : last;
+        }
+        return "";
+      }).filter(Boolean);
+    } else if (!window.isPlaceholderField(p.Authors, "AUTHORS")) {
+      formattedAuthors = String(p.Authors)
+        .split(",")
+        .map(function (s) {
+          return normalizeSingleLineCitationText(s);
+        })
+        .filter(Boolean);
+    }
+
+    if (formattedAuthors.length > 6) {
+      segments.push(`${formattedAuthors.slice(0, 6).join(", ")}, et al.`);
+    } else if (formattedAuthors.length > 0) {
+      segments.push(`${formattedAuthors.join(", ")}.`);
+    }
+
+    const title = window.isPlaceholderField(p.Title, "TITLE")
+      ? ""
+      : normalizeSingleLineCitationText(p.Title).replace(/\.+$/, "");
+    if (title) segments.push(`${title}.`);
+
+    const journalRaw =
+      normalizeSingleLineCitationText(p.JournalAbbrev) ||
+      (window.isPlaceholderField(p.Journal, "JOURNAL")
+        ? ""
+        : normalizeSingleLineCitationText(p.Journal));
+    const journal = journalRaw.replace(/\.+$/, "");
+    if (journal) segments.push(`${journal}.`);
+
+    const year = window.normalizePublicationYear(p["Publication Year"]);
+    const volume = normalizeSingleLineCitationText(p.Volume);
+    const issue = normalizeSingleLineCitationText(p.Issue);
+    const pages = normalizeSingleLineCitationText(p.Pages);
+
+    let bibPart = year ? String(year) : "";
+    let volIssue = "";
+    if (volume) {
+      volIssue = issue ? `${volume}(${issue})` : volume;
+    } else if (issue) {
+      volIssue = `(${issue})`;
+    }
+    if (volIssue) {
+      bibPart = bibPart ? `${bibPart};${volIssue}` : volIssue;
+    }
+    if (pages) {
+      bibPart = bibPart ? `${bibPart}:${pages}` : pages;
+    }
+    if (bibPart) segments.push(`${bibPart}.`);
+
+    const doi = normalizeSingleLineCitationText(
+      p.DOI || window.extractDoiFromUrlClient(p["DOI URL"]),
+    );
+    if (doi) segments.push(`doi:${doi}.`);
+
+    const pmid = window.getPaperPmid(p);
+    if (pmid) segments.push(`PMID: ${pmid}.`);
+
+    return segments.join(" ");
+  };
+
+  /**
+   * 複数論文を番号付き Vancouver 形式テキストへ整形する
+   * @param {Array<object>} papers
+   * @returns {string}
+   */
+  window.formatPapersToVancouver = function (papers) {
+    const list = Array.isArray(papers) ? papers : [];
+    return list
+      .map(function (paper, idx) {
+        return `${idx + 1}. ${window.formatPaperToVancouver(paper)}`;
+      })
+      .join("\n");
+  };
+
+  // 読み込み完了の番兵（必ずファイル末尾に置く）。
+  // このファイルが構文エラー等で末尾まで実行されなかったことを html_js_main の初期化処理で検知するために使う。
+  // ファイル名は文字列で持つ（GAS はコメントを除去して配信するが、文字列は残るので失敗したファイルを特定できる）。
+  window.pubmeetLibLoadedParts = (window.pubmeetLibLoadedParts || []).concat("html_js_lib_papers");
+  })();
+</script>

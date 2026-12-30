@@ -1,0 +1,57 @@
+<!-- 活用のコツセクション -->
+<section class="section" id="tips">
+  <div class="section-header">
+    <h2><i class="fas fa-lightbulb" aria-hidden="true"></i> 活用のコツ</h2>
+  </div>
+  <div class="section-content">
+    <button type="button" class="accordion" aria-expanded="false">
+      <span class="accordion-label">
+        <i class="fas fa-search" aria-hidden="true"></i>
+        <span>効率よく論文を探すコツ</span>
+      </span>
+    </button>
+    <div class="panel">
+      <div class="panel-inner">
+        <ul>
+          <li>キーワード欄には単語を並べるよりも、<strong>短い文章・フレーズで入力するのがおすすめ</strong>です（例：<code>高齢者の転倒を予防する運動療法</code>。日本語・英語のどちらでも可）。文脈や係り受けが伝わることで、AI が <strong>PICO（とくに P：対象、I：介入・評価指標）</strong> の役割を正確に読み取り、狙いに近い検索式を作りやすくなります。</li>
+          <li>短文で入力する際は、<strong>核となる 2〜3 要素（P と I など）に絞る</strong>のがポイントです。比較対象（C）や細かいアウトカム（O）、重症度などの修飾語まで盛り込みすぎると検索条件が厳しくなりすぎるため、まずは核になるテーマで作成し、必要に応じて調整してください（発行年や研究デザインは下のフィルタで指定します）。</li>
+          <li>ヒット数が多く、主題と違う論文が目立つ場合は、「<strong>Geminiで絞る</strong>」や追加指示（例：<code>小児を対象から除外</code>）で調整すると、読む量を減らせます。ただし、関連する論文が外れることもあります。</li>
+          <li>重要な論文が見つかったら、詳細画面から「類似論文」「被引用論文」「参考文献」をたどると、検索式だけでは拾いにくい文献を見つけられます。</li>
+          <li>定期的な文献チェックには、検索履歴の「<strong>この日以降の新着を確認</strong>」を使うと新着分だけを効率よく確認できます。</li>
+        </ul>
+      </div>
+    </div>
+
+    <button type="button" class="accordion" aria-expanded="false">
+      <span class="accordion-label">
+        <i class="fas fa-filter" aria-hidden="true"></i>
+        <span>短時間で論文を選び抜くコツ</span>
+      </span>
+    </button>
+    <div class="panel">
+      <div class="panel-inner">
+        <ul>
+          <li>検索結果を翻訳するときは、先に研究デザインやキーワードで絞り込むと、1 日あたりの翻訳枠（目安 5,000 回）を節約できます。</li>
+          <li>詳細画面では <kbd>←</kbd> / <kbd>→</kbd> で論文を移動しながら <kbd>S</kbd> で保存選択を切り替え、気になる論文だけ <kbd>T</kbd> で日本語訳を表示すると素早く吟味できます。</li>
+          <li>絞り込んだ論文をまとめて保存したいときは、「<strong>一致全件を選択</strong>」を押してから保存します。保存ボタンに「うち非表示 〇件」と出たら、別の条件で選んだ論文も含まれています。不要なら先に「<strong>選択解除</strong>」を押してください。</li>
+        </ul>
+      </div>
+    </div>
+
+    <button type="button" class="accordion" aria-expanded="false">
+      <span class="accordion-label">
+        <i class="fas fa-database" aria-hidden="true"></i>
+        <span>データベースを整理しやすく保つコツ</span>
+      </span>
+    </button>
+    <div class="panel">
+      <div class="panel-inner">
+        <ul>
+          <li>研究テーマやプロジェクトごとにデータベースシートを分けると、1 シート 1,000 件の上限に余裕を持ちながら整理しやすくなります。</li>
+          <li>大量削除や整理など大きな操作をする前には、「<strong>その他 ▾ → シートをコピー</strong>」でバックアップを作っておくと安心です。</li>
+          <li>検索後に画面を閉じてしまっても、「<strong>一時保管を読み込む</strong>」を使えば API 枠を使わず直前の結果を表示し直せます。</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>

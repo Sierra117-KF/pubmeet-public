@@ -1,0 +1,89 @@
+<!-- 免責事項と出典セクション -->
+<section class="section" id="notices">
+  <div class="section-header">
+    <h2><i class="fas fa-scale-balanced" aria-hidden="true"></i> 免責事項と出典</h2>
+  </div>
+  <div class="section-content">
+    <h3>免責事項</h3>
+    <div class="caution">
+      <div class="caution-title">臨床判断には使わないでください</div>
+      <p>
+        PubMeet は文献の検索・整理を補助する研究支援ツールです。診断・治療などの臨床判断や、医療上の助言に使うことはできません。
+      </p>
+    </div>
+    <ul>
+      <li><strong>AI が作る検索式</strong>：誤りや取りこぼしがあります。網羅性が重要な調査では、この検索だけに頼らず、検索式と結果を必ずご自身で確認してください。</li>
+      <li><strong>機械翻訳</strong>：誤訳を含む場合があります。引用や研究上の判断には英語の原文を使ってください。</li>
+      <li><strong>データの鮮度</strong>：保存した論文情報や撤回状態は取得時点のもので、自動更新はされません。最新情報は PubMed（「撤回情報を最新化」も利用可能）で確認してください。</li>
+      <li><strong>無保証</strong>：本アプリは無保証で提供され、利用によって生じた損害について開発者は責任を負いません。</li>
+    </ul>
+
+    <h3>外部へ送られるデータ</h3>
+    <p>
+      PubMeet はご自身の Google アカウントとスプレッドシート内で動作し、論文データや API キーが開発者に送られることはありません。処理に必要な通信先は次のとおりです。
+    </p>
+    <div class="table-container">
+      <table class="feature-table">
+        <thead>
+          <tr>
+            <th>送信先</th>
+            <th>送られるデータ</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Google（Gemini API）</td>
+            <td>検索キーワード、著者名、検索式、調整の指示文（調整・自動修正時は現在のヒット件数、適用中の絞り込み条件、PubMed の解釈・警告も含みます）</td>
+          </tr>
+          <tr>
+            <td>Google（翻訳機能）</td>
+            <td>翻訳するアブストラクトの英語原文</td>
+          </tr>
+          <tr>
+            <td>NCBI（E-utilities）</td>
+            <td>検索式、PMID、NCBI API キー（設定時）</td>
+          </tr>
+          <tr>
+            <td>GitHub（公開リポジトリ）</td>
+            <td>モデル一覧とバージョン情報の読み込みのみ（利用者データは送りません）</td>
+          </tr>
+          <tr>
+            <td>Google Fonts / cdnjs（Font Awesome）</td>
+            <td>画面表示用のフォント・アイコンの読み込みのみ（ブラウザから読み込みます。検索語や論文データなどの利用者データは送りません）</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p>
+      「チャットAIで作成」では、PubMeet からチャット AI へデータを送ることはありません。コピーした指示文（検索キーワードと著者名を含みます。修正用の指示文には、検索式・件数・PubMed の警告なども入ります）を、利用者ご自身がチャット AI に送ります。入力した内容の扱いは、各サービスの規約と設定によります。
+    </p>
+    <div class="caution">
+      <div class="caution-title">個人情報・機密情報を入力しないでください</div>
+      <p>
+        Gemini API の無料枠では、送信内容が Google の製品改善に使われ、人が読む場合があります。患者の個人情報・機密情報・未発表の研究内容は入力しないでください。利用には
+        <a href="https://aistudio.google.com/docs/terms" target="_blank" rel="noopener noreferrer">Gemini API 追加利用規約</a>
+        への同意が必要で、EEA・スイス・英国からは有料枠でのみ利用できます。
+      </p>
+    </div>
+
+    <h3>出典</h3>
+    <p>
+      書誌情報とアブストラクトは NCBI E-utilities を通じて PubMed<sup>®</sup> から取得しています。
+    </p>
+    <div class="note">
+      <div class="note-title">Data Source</div>
+      <p>Courtesy of the U.S. National Library of Medicine.</p>
+    </div>
+    <p>
+      出版社や著者が著作権を持つ場合があります。シートを公開・再配布する際は各出版社の利用条件および
+      <a href="https://www.ncbi.nlm.nih.gov/home/about/policies/" target="_blank" rel="noopener noreferrer">NCBI Website and Data Usage Policies and Disclaimers</a>
+      を確認してください。
+    </p>
+
+    <h3>商標</h3>
+    <ul>
+      <li>PubMed<sup>®</sup>、MEDLINE<sup>®</sup>、MeSH<sup>®</sup> は米国国立医学図書館（NLM）の登録商標です。Google、Gemini、Google Apps Script、Google スプレッドシートは Google LLC の商標です。</li>
+      <li>PubMeet は個人が開発した独立したツールであり、NLM、NCBI、Google が提供・承認・推奨するものではありません。</li>
+    </ul>
+  </div>
+</section>

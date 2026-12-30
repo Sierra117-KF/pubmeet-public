@@ -1,0 +1,790 @@
+<style>
+  /* html_css_database: データベース — シート中心ワークスペース・撤回/研究デザイン/保存済みバッジ・DB の絞り込み・コピー/移動・引用/表出力モーダル
+   * html_index.html の <head> で base → components → modals → pages → database → search → responsive の順に読み込む。
+   * 同じ詳細度のルールは後に読み込んだ方が勝つ。ファイルの読み込み順と、ファイル内の並び順を入れ替えない。 */
+
+  /* ============================================================
+   * データベース管理 — シート中心ワークスペース
+   * ============================================================ */
+  .page-header h2 .page-icon-papers {
+    color: var(--secondary);
+  }
+
+  /* どのシートを見ているか・シート全体への操作をまとめた緑の面。下の絞り込み（灰色）・論文一覧（白）と分ける */
+  .db-sheet-zone {
+    --btn-tonal-bg: var(--dark-surface);
+    --btn-tonal-border: var(--btn-white-border);
+    margin: calc(-1 * var(--section-pad-y)) calc(-1 * var(--section-pad-x)) 0;
+    padding: 16px var(--section-pad-x) 18px;
+    border-top: 4px solid var(--zone-mark);
+    border-radius: var(--section-radius) var(--section-radius) 0 0;
+    background-color: var(--zone-wash);
+  }
+
+  .db-selector-bar {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 14px 18px;
+  }
+
+  .db-selector-main {
+    flex: 1 1 380px;
+    min-width: 0;
+  }
+
+  .db-selector-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 7px;
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: var(--zone-ink);
+  }
+
+  .db-selector-label i {
+    color: var(--zone-mark);
+    font-size: 0.82rem;
+  }
+
+  .db-selector-controls {
+    display: flex;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .db-selector-controls select.form-control {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .db-reload-btn {
+    flex-shrink: 0;
+    padding: 10px 14px;
+    gap: 6px;
+  }
+
+  .db-selector-create {
+    flex: 0 0 auto;
+  }
+
+  /* 選択中シートのステータス＆アクションバナー */
+  /* animation: paperFadeIn ... both で transform が残りスタッキングコンテキストを作るため、
+     内部の「その他」ドロップダウンが後続の検索欄（position: relative）の背面に回らないよう z-index を明示する */
+  .db-sheet-banner {
+    position: relative;
+    z-index: 20;
+    margin-top: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px 18px;
+    animation: paperFadeIn 0.22s ease both;
+  }
+
+  .db-sheet-banner-info {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 260px;
+  }
+
+  .db-sheet-title-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+  }
+
+  .db-sheet-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--dark-text);
+    letter-spacing: -0.01em;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .db-sheet-metrics {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+  }
+
+  .db-sheet-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  /* シート操作「その他 ▾」ドロップダウンメニュー */
+  .db-more-menu {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .db-more-btn .db-more-caret {
+    font-size: 0.7rem;
+    transition: transform 0.16s ease;
+  }
+
+  .db-more-btn.is-open .db-more-caret {
+    transform: rotate(180deg);
+  }
+
+  .db-more-dropdown {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 204px;
+    padding: 6px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--dark-border);
+    background-color: var(--dark-surface);
+    box-shadow: var(--shadow-lg);
+    z-index: 60;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .db-more-dropdown[hidden] {
+    display: none;
+  }
+
+  .db-more-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    padding: 8px 11px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--dark-text);
+    font-size: 0.84rem;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background-color 0.14s ease,
+      color 0.14s ease;
+  }
+
+  .db-more-item i {
+    width: 15px;
+    text-align: center;
+    color: var(--dark-text-secondary);
+    flex-shrink: 0;
+  }
+
+  .db-more-item:hover:not(:disabled) {
+    background-color: var(--primary-ghost);
+    color: var(--primary-dark);
+  }
+
+  .db-more-item:hover:not(:disabled) i {
+    color: var(--primary);
+  }
+
+  .db-more-item--danger {
+    color: var(--accent);
+  }
+
+  .db-more-item--danger i {
+    color: var(--accent);
+  }
+
+  .db-more-item--danger:hover:not(:disabled) {
+    background-color: var(--accent-ghost);
+    color: var(--accent-dark);
+  }
+
+  .db-more-item--danger:hover:not(:disabled) i {
+    color: var(--accent-dark);
+  }
+
+  .db-more-item:disabled {
+    color: var(--disabled-text);
+    cursor: not-allowed;
+    opacity: 0.65;
+  }
+
+  .db-more-divider {
+    height: 1px;
+    margin: 4px 6px;
+    background-color: var(--dark-border-subtle);
+  }
+
+  .form-text-description {
+    word-wrap: break-word;
+    overflow-wrap: break-word;
+    font-size: 0.9rem;
+    line-height: 1.65;
+    color: var(--dark-text-secondary);
+  }
+
+  /* ============================================================
+   * 撤回警告・研究デザイン・保存済みバッジ・DB検索＆個別操作・引用出力
+   * ============================================================ */
+
+  /* 危険系メトリクスバッジ */
+  .badge-danger {
+    color: var(--accent-dark);
+  }
+
+  /* カード内の選択チェックボックス */
+  .paper-select-label {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .paper-select-checkbox {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--primary);
+    cursor: pointer;
+  }
+
+  /* 検索結果も DB も 0 件から選ぶので、選んだ論文を目立たせる */
+  .paper-item.is-checked {
+    background-color: var(--primary-ghost);
+    box-shadow: inset 3px 0 0 var(--primary);
+  }
+
+  /* 懸念表明・撤回の左の線は、選択中の線より優先する（選択のルールと詳細度を揃え、後ろに置く） */
+  .paper-item.is-concern {
+    box-shadow: inset 3px 0 0 var(--warning-border);
+  }
+
+  .paper-item.is-retracted {
+    background-color: var(--accent-ghost);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+
+  /* カード内バッジ行（撤回・保存済み・研究デザイン） */
+  .paper-badges-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 6px 0 8px;
+  }
+
+  .paper-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-xs);
+    font-size: 0.75rem;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+
+  .paper-badge--retracted {
+    background-color: var(--accent);
+    color: var(--text-on-primary);
+  }
+
+  .paper-badge--concern {
+    background-color: var(--warning-ghost);
+    color: var(--warning-dark);
+  }
+
+  .paper-badge--saved {
+    padding-left: 0;
+    color: var(--secondary-dark);
+  }
+
+  /* 分類は灰色の四角いタグ */
+  .paper-badge--pubtype,
+  .paper-badge--unverified,
+  .paper-badge--notice {
+    background-color: var(--tag-bg);
+    color: var(--dark-text-secondary);
+  }
+
+  /* 色の付いた行では、灰色のタグが背景に溶けるので白にする */
+  .paper-item.is-checked :is(.paper-badge--pubtype, .paper-badge--unverified, .paper-badge--notice, .paper-meta-keyword),
+  .paper-item.is-retracted :is(.paper-badge--pubtype, .paper-meta-keyword) {
+    background-color: var(--dark-surface);
+  }
+
+  /* 詳細モーダル：出版年の右に置く撤回情報バッジ（撤回はまれなので控えめに。説明は title） */
+  .modal-retraction-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: 8px;
+    padding: 2px 9px;
+    border-radius: var(--radius-xs);
+    font-size: 0.72rem;
+    font-weight: 600;
+    line-height: 1.5;
+    white-space: nowrap;
+    vertical-align: middle;
+    cursor: help;
+  }
+
+  .modal-retraction-badge i {
+    font-size: 0.68rem;
+  }
+
+  .modal-retraction-badge--retracted {
+    background-color: var(--accent-ghost);
+    color: var(--accent-dark);
+  }
+
+  .modal-retraction-badge--concern {
+    background-color: var(--warning-ghost);
+    color: var(--warning-dark);
+  }
+
+  .modal-retraction-badge--notice {
+    background-color: var(--tag-bg);
+    color: var(--dark-text-secondary);
+  }
+
+  .modal-retraction-badge--unverified {
+    background-color: var(--tag-bg);
+    color: var(--dark-text-muted);
+    font-weight: 500;
+  }
+
+  .modal-retraction-badge--clear {
+    background-color: var(--secondary-ghost);
+    color: var(--secondary-dark);
+    font-weight: 500;
+  }
+
+  .modal-pubtypes-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 4px;
+  }
+
+  .modal-pubtypes-raw {
+    margin: 6px 0 0;
+    font-size: 0.76rem;
+    color: var(--dark-text-muted);
+    font-family: var(--font-mono);
+  }
+
+  /* 検索結果・DB 画面共通：高速検索・絞り込み・ソートパネル（全コントロールの高さ 36px 統一） */
+  .db-filter-panel {
+    --btn-tonal-bg: var(--dark-surface);
+    --btn-tonal-border: var(--btn-white-border);
+    margin: 0 calc(-1 * var(--section-pad-x));
+    padding: 12px var(--section-pad-x);
+    background-color: var(--tag-bg);
+  }
+
+  .db-filter-panel .form-control-sm {
+    height: 36px;
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 0.86rem;
+    line-height: 1.3;
+  }
+
+  .db-filter-panel select.form-control-sm {
+    padding-right: 32px;
+    background-position: right 9px center;
+    background-size: 14px 14px;
+  }
+
+  .db-filter-panel .btn-sm {
+    height: 36px;
+    min-height: 36px;
+    padding: 0 12px;
+    font-size: 0.83rem;
+  }
+
+  .db-filter-panel .pmc-filter-toggle {
+    height: 36px;
+    min-height: 36px;
+    font-size: 0.82rem;
+    white-space: nowrap;
+  }
+
+  .db-filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+  }
+
+  .db-search-input-wrap {
+    position: relative;
+    flex: 1 1 280px;
+    min-width: 200px;
+  }
+
+  .db-search-icon {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--dark-text-muted);
+    font-size: 0.85rem;
+    pointer-events: none;
+  }
+
+  .db-search-input {
+    padding-left: 32px !important;
+    padding-right: 30px !important;
+  }
+
+  .db-search-clear-btn {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 24px;
+    height: 24px;
+    border: none;
+    background: transparent;
+    color: var(--dark-text-muted);
+    border-radius: var(--radius-full);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .db-search-clear-btn:hover {
+    background-color: var(--dark-hover);
+    color: var(--dark-text);
+  }
+
+  .db-filter-primary-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .db-sort-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
+
+  .db-sort-wrap select.form-control-sm {
+    width: auto;
+  }
+
+  .db-inline-label {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--dark-text-secondary);
+    white-space: nowrap;
+  }
+
+  .db-filter-toggle-btn.is-active {
+    background-color: var(--btn-tonal-hover);
+  }
+
+  .db-filter-toggle-btn .filter-toggle-caret {
+    font-size: 0.68rem;
+    transition: transform 0.16s ease;
+  }
+
+  .db-filter-toggle-btn.is-open .filter-toggle-caret {
+    transform: rotate(180deg);
+  }
+
+  .filter-active-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    background-color: var(--primary);
+    color: var(--text-on-primary);
+    font-family: var(--font-mono);
+    font-size: 0.7rem;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .filter-active-badge[hidden] {
+    display: none;
+  }
+
+  .db-filter-advanced {
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--dark-border);
+  }
+
+  .db-filter-advanced[hidden] {
+    display: none;
+  }
+
+  .db-filter-advanced-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px 12px;
+    align-items: end;
+  }
+
+  .db-filter-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .db-filter-group .db-inline-label {
+    font-size: 0.76rem;
+  }
+
+  .db-filter-group .form-control-sm {
+    width: 100%;
+  }
+
+  .db-year-range-inputs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .db-year-input {
+    flex: 1 1 0;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .db-year-sep {
+    color: var(--dark-text-muted);
+    font-size: 0.82rem;
+    flex-shrink: 0;
+  }
+
+  .db-filter-toggles-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  /* 本文中の <code> の前後で文章が割れないよう、本文は通常の段落にし、アイコンだけ左の余白に置く（.form-field-note と同じ方式） */
+  .db-filter-footnote {
+    position: relative;
+    margin: 8px 0 0;
+    padding-left: calc(1.25em + 6px);
+    font-size: 0.78rem;
+    line-height: 1.6;
+    color: var(--dark-text-muted);
+  }
+
+  .db-filter-footnote i {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 1.25em;
+    line-height: inherit;
+    text-align: center;
+  }
+
+  .db-selection-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* 50件段階描画フッター */
+  .db-pagination-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding-top: 14px;
+  }
+
+  .db-pagination-info {
+    font-size: 0.84rem;
+    color: var(--dark-text-secondary);
+    font-weight: 500;
+  }
+
+  .db-pagination-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* コピー／移動モーダル */
+  .db-modal-group-label {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 6px;
+    font-size: 0.86rem;
+    color: var(--dark-text);
+  }
+
+  .transfer-mode-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .transfer-mode-option {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 12px;
+    border: 1px solid var(--field-border);
+    border-radius: var(--radius-sm);
+    background-color: var(--dark-surface);
+    cursor: pointer;
+    font-size: 0.84rem;
+  }
+
+  .transfer-mode-option input {
+    margin-top: 3px;
+    accent-color: var(--primary);
+  }
+
+  .transfer-duplicate-option {
+    margin-top: 12px;
+    padding: 10px 12px;
+    background-color: var(--warning-ghost);
+    border-radius: var(--radius-sm);
+  }
+
+  .transfer-duplicate-checkbox-label {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 0.84rem;
+    color: var(--dark-text);
+  }
+
+  .transfer-duplicate-checkbox-label input {
+    margin-top: 3px;
+    accent-color: var(--warning);
+  }
+
+  .transfer-duplicate-checkbox-label small {
+    display: block;
+    margin-top: 2px;
+    color: var(--dark-text-secondary);
+    font-size: 0.78rem;
+  }
+
+  /* 引用エクスポートモーダル（幅の .modal-content-lg は html_css_modals.html で定義） */
+  .export-options-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto;
+    gap: 10px;
+    align-items: end;
+  }
+
+  .export-options-grid .form-group {
+    margin-bottom: 0;
+  }
+
+  .export-generate-action {
+    display: flex;
+    align-items: flex-end;
+  }
+
+  .export-citation-hint {
+    margin: 10px 0 12px;
+  }
+
+  .export-preview-group {
+    margin-top: 10px;
+    margin-bottom: 0;
+  }
+
+  .export-preview-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 6px;
+  }
+
+  .export-preview-header label {
+    margin-bottom: 0;
+  }
+
+  .export-preview-stat {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--primary-dark);
+  }
+
+  .export-citation-textarea {
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    line-height: 1.5;
+    background-color: var(--dark-surface-light);
+    resize: vertical;
+  }
+
+  .export-citation-footer {
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .export-citation-primary-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* CSV / Excel 出力モーダル */
+  .export-table-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .export-table-filename {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .export-table-filename code {
+    display: block;
+    padding: 7px 10px;
+    border: 1px dashed var(--dark-border);
+    border-radius: var(--radius-sm);
+    background-color: var(--dark-surface-light);
+    color: var(--primary-dark);
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+  }
+</style>

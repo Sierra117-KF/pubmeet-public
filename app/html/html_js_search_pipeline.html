@@ -1,0 +1,627 @@
+<script>
+  // ============================================================
+  // html_js_search_pipeline.html
+  // 責務: 検索〜論文取得の段階実行パイプライン（確定式実行・eLink 探索）、
+  //       PubMed_Output の上書き確認モーダル・eLink 探索の起動（詳細モーダルのボタンと、検索履歴の「もう一度取得」）、
+  //       一時保管件数のバッジ
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // 一時保管シート（PubMed_Output）の件数（updateCachedResultsBadge が更新し、上書き確認で使う）
+  let cachedOutputCount = 0;
+
+  /**
+   * 一時保管シート（PubMed_Output）の件数バッジを更新する
+   * @param {number} count
+   */
+  window.updateCachedResultsBadge = function (count) {
+    const badge = document.getElementById("cached-results-count");
+    const n = Number(count) > 0 ? Math.floor(Number(count)) : 0;
+    cachedOutputCount = n;
+    if (badge) {
+      if (n > 0) {
+        badge.textContent = `${n}件`;
+        badge.style.display = "inline-flex";
+      } else {
+        badge.textContent = "";
+        badge.style.display = "none";
+      }
+    }
+  };
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    const databaseSheetInput = document.getElementById("database-sheet");
+
+    // 検索式ワークベンチ要素
+    const searchFormulaInput = document.getElementById("search-formula");
+    const executeFormulaButton = document.getElementById("executeFormulaButton");
+
+    // PubMed_Output 上書き確認モーダル要素
+    const overwriteOutputModal = document.getElementById(
+      "overwriteOutputConfirmModal",
+    );
+    const closeOverwriteOutputModalBtn = document.getElementById(
+      "closeOverwriteOutputModal",
+    );
+    const cancelOverwriteOutputButton = document.getElementById(
+      "cancelOverwriteOutputButton",
+    );
+    const confirmOverwriteOutputButton = document.getElementById(
+      "confirmOverwriteOutputButton",
+    );
+    const overwriteOutputMessageEl = document.getElementById(
+      "overwrite-output-confirm-message",
+    );
+
+    // 論文詳細モーダル内 eLink 探索セクション
+    const modalElinkSection = document.getElementById("modal-elink-section");
+
+    // ============================================================
+    // 検索〜論文取得の段階実行（確定式実行・eLink 探索の共通パイプライン）
+    //   PMID 探索 → 書誌の 50 件ずつ取得 → PubMed_Output への確定 を 1 つの排他ジョブで貫通させる。
+    //   確定（finalizePubMedOutputFlow。0 件なら searchPubMedPmids）より前に中断・失敗したときは、一時保管シート・検索履歴・
+    //   画面の検索結果を変更しない。確定中の失敗では変わっていることがあるので、サーバーの応答から見分けて案内する。
+    // ============================================================
+
+    const PIPELINE_CANCEL_NOTE =
+      "中断を受け付けました。現在の工程が終わったら停止します（一時保管シートと検索履歴は変更しません）...";
+    const PIPELINE_FETCH_CANCEL_NOTE =
+      "中断を受け付けました。現在のバッチの取得が終わったら停止し、取得途中の結果は破棄します（一時保管シートと検索履歴は変更しません）...";
+
+    /**
+     * 段階実行の排他ジョブを開始する（中断ボタン付き）
+     * @param {object} plan - buildSearchPipelinePlan の戻り値
+     * @param {string} label - 処理名（待機案内・進捗カードに出す）
+     * @returns {object|null} ジョブハンドル（別の処理を実行中なら null）
+     */
+    function beginPaperFetchPipelineJob(plan, label) {
+      return window.beginExclusiveJob({
+        key: "pubmedOutputFetch",
+        label: label,
+        status: window.formatPipelineStepStatus(plan, plan.steps[0].id),
+        cancellable: true,
+        cancelNote: PIPELINE_CANCEL_NOTE,
+        // 中断の要求はジョブの isCancelRequested() で各工程の応答後に確認する
+        onCancel: function () {},
+      });
+    }
+
+    /**
+     * 段階実行の工程表示を切り替える（進捗バーは書誌取得の工程だけで出す）
+     * @param {object} job
+     * @param {object} plan
+     * @param {string} stepId
+     */
+    function setPipelineStep(job, plan, stepId) {
+      job.update({
+        status: window.formatPipelineStepStatus(plan, stepId),
+        percent: null,
+      });
+    }
+
+    /**
+     * 段階実行を途中で止めたときの後始末（ジョブ解放と通知）
+     * エラーの理由は callServer / callServerInChunks がトーストで表示済み。ここでは一時保管シートの状態と次の操作を、
+     * 閉じるまで消えないステータスで案内する。中断はここで案内する
+     * @param {object} job
+     * @param {string} label - 処理名
+     * @param {string} reason - "cancelled" | "error"
+     * @param {string} [outcome] - エラーのとき、シートを書き換えうる工程なら resolvePipelineStopOutcome の戻り値
+     *   （省略時は「変更していません」と案内する）
+     */
+    function stopPaperFetchPipeline(job, label, reason, outcome) {
+      job.finish({ type: "silent" });
+      if (reason === "cancelled") {
+        const msg = `${label}を中断しました。一時保管シート（PubMed_Output）と検索履歴は変更していません。`;
+        window.updateStatus(msg, "warning");
+        window.showToast("warning", `${label}を中断`, msg);
+        return;
+      }
+      // 直前のトースト（失敗の理由。数秒で消える）とは別の内容なので、抑止させずに並べて出す
+      window.updateStatus(
+        window.formatPipelineErrorText(label, outcome),
+        "error",
+        { alongsideToast: true },
+      );
+    }
+
+    /**
+     * 書誌を 50 件ずつ取得する工程（シートには書き込まない）
+     * @param {object} job
+     * @param {object} plan
+     * @param {Array<string>} pmids - 取得する PMID（表示順）
+     * @param {number} chunkSize
+     * @param {{ onDone: function({papers: Array<object>, missingPmids: Array<string>}): void, onStop: function(string): void }} handlers
+     */
+    function runPipelineFetchStep(job, plan, pmids, chunkSize, handlers) {
+      const papers = [];
+      const missingPmids = [];
+      job.update({ cancelNote: PIPELINE_FETCH_CANCEL_NOTE });
+      const controller = window.callServerInChunks(
+        "fetchPapersChunkByPmids",
+        pmids,
+        {
+          job: job,
+          operation: "論文情報の取得",
+          chunkSize: Number(chunkSize) || 50,
+          buildParams: function (chunkItems) {
+            return { pmids: chunkItems };
+          },
+          formatProgress: function (meta) {
+            return window.formatPipelineStepStatus(
+              plan,
+              "fetch",
+              "論文情報を取得中... " +
+                window.formatCountProgressText(meta.processedCount, meta.totalCount),
+            );
+          },
+          onChunkSuccess: function (response) {
+            const d = (response && response.data) || {};
+            (Array.isArray(d.papers) ? d.papers : []).forEach(function (p) {
+              papers.push(p);
+            });
+            (Array.isArray(d.missingPmids) ? d.missingPmids : []).forEach(
+              function (id) {
+                missingPmids.push(id);
+              },
+            );
+          },
+          onComplete: function (summary) {
+            job.update({ cancelNote: PIPELINE_CANCEL_NOTE });
+            if (summary.error) {
+              handlers.onStop("error");
+            } else if (summary.cancelled || job.isCancelRequested()) {
+              // 最終バッチの実行中に中断が押された場合も、確定せずに破棄する（中断したのに結果が変わらないように）
+              handlers.onStop("cancelled");
+            } else {
+              handlers.onDone({ papers: papers, missingPmids: missingPmids });
+            }
+          },
+        },
+      );
+      // 同期エラーで開始できなかった場合は onComplete が呼ばれない
+      if (!controller) handlers.onStop("error");
+    }
+
+    /**
+     * 確定した中核検索式による論文取得の段階実行
+     * @param {object} spec
+     * @param {string} [spec.databaseSheet] - 保存先 DB シート（任意・開始時に固定。指定時のみ保存済み照合を行う）
+     * @param {object} spec.searchParams - 開始時に固定した検索条件（collectSearchParams）
+     * @param {string} spec.coreFormula - 確定した中核検索式
+     * @param {string} [spec.searchModel]
+     * @param {string} [spec.searchEffort]
+     */
+    function runFormulaSearchPipeline(spec) {
+      const plan = window.buildSearchPipelinePlan("formula");
+      const label = "論文取得";
+      const job = beginPaperFetchPipelineJob(plan, label);
+      if (!job) return;
+
+      const databaseSheet = spec.databaseSheet;
+      const searchParams = spec.searchParams;
+      let step2Data = null;
+      const searchModel = spec.searchModel || "";
+      const searchEffort = spec.searchEffort || "";
+
+      // 画面の共有状態（currentFormulaPreview など）に PMID の配列や添字を持ち込まないよう外す
+      const toDisplayData = function (data) {
+        const out = Object.assign(
+          { searchModel: searchModel, searchEffort: searchEffort },
+          data,
+        );
+        delete out.pmids;
+        delete out.keptIndices;
+        delete out.chunkSize;
+        return out;
+      };
+
+      // 件数確認済みの状態として、開始時の検索条件で検索式ワークベンチを更新する（確定前に止まった場合も件数を残す）
+      const applyStep2ToWorkbench = function () {
+        if (!step2Data) return;
+        window.applyFormulaWorkbenchState(
+          toDisplayData(step2Data),
+          true,
+          {
+            conditionSignature: window.buildFormulaConditionSignature(
+              step2Data.coreFormula || "",
+              searchParams,
+            ),
+          },
+        );
+      };
+
+      const stop = function (reason, outcome) {
+        if (step2Data) {
+          applyStep2ToWorkbench();
+        }
+        stopPaperFetchPipeline(job, label, reason, outcome);
+      };
+
+      const finalizeStep = function (fetched) {
+        if (job.isCancelRequested()) return stop("cancelled");
+        const richPapers = fetched.papers;
+        job.update({ cancellable: false, onCancel: null });
+        setPipelineStep(job, plan, "finalize");
+        window.callServer(
+          "finalizePubMedOutputFlow",
+          Object.assign({}, searchParams, {
+            origin: "search",
+            databaseSheet: databaseSheet,
+            coreFormula: step2Data.coreFormula,
+            searchModel: searchModel,
+            searchEffort: searchEffort,
+            totalCount: step2Data.totalCount,
+            queryTranslation: step2Data.queryTranslation || "",
+            phrasesNotFound: step2Data.phrasesNotFound || [],
+            fieldsNotFound: step2Data.fieldsNotFound || [],
+            warnings: step2Data.warnings || [],
+            missingPmids: fetched.missingPmids,
+            papers: richPapers.map(window.stripPaperForSheetFinalize),
+          }),
+          {
+            operation: "検索結果の保存",
+            job: job,
+            onSuccess: function (response) {
+              job.finish({ type: "silent" });
+              const d = response.data || {};
+              // サーバーは論文本文を返さない。取得済みの論文（引用整形用の書誌を含む）から残した分だけを使う
+              const keptPapers = Array.isArray(d.keptIndices)
+                ? d.keptIndices
+                    .map(function (i) {
+                      return richPapers[i];
+                    })
+                    .filter(Boolean)
+                : richPapers;
+              window.applyFetchedSearchResult(
+                Object.assign(toDisplayData(Object.assign({}, step2Data, d)), {
+                  papers: keptPapers,
+                }),
+                searchParams,
+                databaseSheet,
+                response.message,
+              );
+            },
+            onError: function (_message, response) {
+              stop("error", window.resolvePipelineStopOutcome("finalize", response));
+            },
+          },
+        );
+      };
+
+      const searchStep = function (coreFormula) {
+        setPipelineStep(job, plan, "search");
+        window.callServer(
+          "searchPubMedPmids",
+          Object.assign({}, searchParams, {
+            databaseSheet: databaseSheet,
+            coreFormula: coreFormula,
+            searchModel: searchModel,
+            searchEffort: searchEffort,
+          }),
+          {
+            operation: "PubMed検索",
+            job: job,
+            onSuccess: function (response) {
+              step2Data = response.data || {};
+              if (step2Data.finalizedEmpty) {
+                // 0 件はサーバーがこの工程で確定済み（一時保管シートのクリアと履歴記録）。中断より完了を優先する
+                job.finish({ type: "silent" });
+                window.applyFetchedSearchResult(
+                  Object.assign(toDisplayData(step2Data), { papers: [] }),
+                  searchParams,
+                  databaseSheet,
+                  response.message,
+                );
+                return;
+              }
+              if (job.isCancelRequested()) return stop("cancelled");
+              applyStep2ToWorkbench();
+              runPipelineFetchStep(
+                job,
+                plan,
+                Array.isArray(step2Data.pmids) ? step2Data.pmids : [],
+                step2Data.chunkSize,
+                {
+                  onDone: finalizeStep,
+                  onStop: stop,
+                },
+              );
+            },
+            // 0 件のときはこの工程で確定するので、ここでもシートが変わっていることがある
+            onError: function (_message, response) {
+              stop("error", window.resolvePipelineStopOutcome("search", response));
+            },
+          },
+        );
+      };
+
+      searchStep(spec.coreFormula);
+    }
+
+    /**
+     * eLink 探索の結果を確定する工程
+     * @param {object} job
+     * @param {object} plan
+     * @param {string} label
+     * @param {object} spec - { origin, seedPmid?, databaseSheet, inputCount, omittedCount, emptyMessage, fetched }
+     */
+    function finalizeDirectPipeline(job, plan, label, spec) {
+      const richPapers = spec.fetched.papers;
+      if (richPapers.length === 0) {
+        // 書誌が 1 件も取れなかった: 一時保管シートを変えずに「該当なし」だけ知らせる
+        job.finish({ type: "silent" });
+        window.applyDirectPmidFlowResult(
+          {
+            papers: [],
+            origin: spec.origin,
+            missingPmids: spec.fetched.missingPmids,
+          },
+          spec.databaseSheet,
+          spec.emptyMessage,
+        );
+        return;
+      }
+      if (job.isCancelRequested()) {
+        stopPaperFetchPipeline(job, label, "cancelled");
+        return;
+      }
+      job.update({ cancellable: false, onCancel: null });
+      setPipelineStep(job, plan, "finalize");
+      window.callServer(
+        "finalizePubMedOutputFlow",
+        {
+          origin: spec.origin,
+          seedPmid: spec.seedPmid || "",
+          databaseSheet: spec.databaseSheet,
+          inputCount: spec.inputCount,
+          omittedCount: spec.omittedCount,
+          missingPmids: spec.fetched.missingPmids,
+          emptyMessage: spec.emptyMessage || "",
+          papers: richPapers.map(window.stripPaperForSheetFinalize),
+        },
+        {
+          operation: label + "結果の保存",
+          job: job,
+          onSuccess: function (response) {
+            job.finish({ type: "silent" });
+            window.applyDirectPmidFlowResult(
+              Object.assign({}, response.data || {}, { papers: richPapers }),
+              spec.databaseSheet,
+              response.message,
+            );
+          },
+          onError: function (_message, response) {
+            stopPaperFetchPipeline(
+              job,
+              label,
+              "error",
+              window.resolvePipelineStopOutcome("finalize", response),
+            );
+          },
+        },
+      );
+    }
+
+    /**
+     * eLink 芋づる式探索の段階実行（関連 PMID の探索 → 書誌の 50 件ずつ取得 → 確定）
+     * @param {string} pmid - 起点論文の PMID
+     * @param {string} mode - "similar" | "citedin" | "refs"
+     * @param {string} modeLabel - 表示名（例: "被引用論文"）
+     * @param {string} targetDb - 保存済み照合の対象 DB シート（開始時に固定）
+     * @returns {boolean} 開始したら true（別の処理を実行中なら false）
+     */
+    function runElinkPipeline(pmid, mode, modeLabel, targetDb) {
+      const plan = window.buildSearchPipelinePlan("elink");
+      const label = `${modeLabel}の探索`;
+      const job = beginPaperFetchPipelineJob(plan, label);
+      if (!job) return false;
+      window.callServer(
+        "searchRelatedPmids",
+        { pmid: pmid, mode: mode, databaseSheet: targetDb },
+        {
+          operation: label,
+          job: job,
+          status: window.formatPipelineStepStatus(
+            plan,
+            "search",
+            `PubMed eLink で PMID:${pmid} の${modeLabel}を探索中...`,
+          ),
+          onSuccess: function (response) {
+            const d = response.data || {};
+            const pmids = Array.isArray(d.pmids) ? d.pmids : [];
+            if (pmids.length === 0) {
+              job.finish({ type: "silent" });
+              window.applyDirectPmidFlowResult(
+                { papers: [], origin: d.origin },
+                targetDb,
+                d.emptyMessage,
+              );
+              return;
+            }
+            if (job.isCancelRequested()) {
+              stopPaperFetchPipeline(job, label, "cancelled");
+              return;
+            }
+            runPipelineFetchStep(job, plan, pmids, d.chunkSize, {
+              onDone: function (fetched) {
+                finalizeDirectPipeline(job, plan, label, {
+                  origin: d.origin,
+                  seedPmid: d.seedPmid,
+                  databaseSheet: d.databaseSheet || targetDb,
+                  inputCount: d.inputCount,
+                  omittedCount: d.omittedCount,
+                  emptyMessage: d.emptyMessage,
+                  fetched: fetched,
+                });
+              },
+              onStop: function (reason) {
+                stopPaperFetchPipeline(job, label, reason);
+              },
+            });
+          },
+          onError: function () {
+            stopPaperFetchPipeline(job, label, "error");
+          },
+        },
+      );
+      return true;
+    }
+
+    // 確定した検索式で論文を取得
+    if (executeFormulaButton) {
+      executeFormulaButton.addEventListener("click", function () {
+        const databaseSheet = databaseSheetInput
+          ? databaseSheetInput.value.trim()
+          : "";
+        const coreFormula = searchFormulaInput
+          ? searchFormulaInput.value.trim()
+          : "";
+        if (!coreFormula) {
+          window.showToast(
+            "error",
+            "入力エラー",
+            "実行する中核検索式を入力してください。",
+          );
+          window.openFormulaEditor();
+          return;
+        }
+
+        // 開始時点の条件（新着差分フィルタを含む）を固定する（完了時に現在のフォーム値を参照しない）
+        // 「PubMed 検索 → 50 件ずつ書誌取得 → 確定」の段階実行。確定までは既存の検索結果を残す
+        // 履歴に残すモデル名・effort は、この検索式を作ったときの値だけを使う。
+        // 不明なら空のまま記録し、設定欄の現在のモデルでは補わない（実際には使っていないモデル名が残るため）
+        const formulaPreview = appState.currentFormulaPreview || {};
+        runFormulaSearchPipeline({
+          databaseSheet: databaseSheet,
+          searchParams: window.collectSearchParams({ includeDelta: true }),
+          coreFormula: coreFormula,
+          searchModel: formulaPreview.searchModel || "",
+          searchEffort: formulaPreview.searchEffort || "",
+        });
+      });
+    }
+
+    // ============================================================
+    // PubMed_Output 上書き確認・eLink 芋づる式探索
+    // ============================================================
+
+    let pendingOverwriteCallback = null;
+
+    function closeOverwriteOutputModal() {
+      pendingOverwriteCallback = null;
+      if (overwriteOutputModal) overwriteOutputModal.classList.remove("show");
+    }
+
+    if (closeOverwriteOutputModalBtn) {
+      closeOverwriteOutputModalBtn.addEventListener(
+        "click",
+        closeOverwriteOutputModal,
+      );
+    }
+    if (cancelOverwriteOutputButton) {
+      cancelOverwriteOutputButton.addEventListener(
+        "click",
+        closeOverwriteOutputModal,
+      );
+    }
+    // 背景クリックや Esc（html_js_main）で閉じたときの pendingOverwriteCallback は残してよい。使うのはこのモーダルの
+    // ボタンだけで、次に開くときに必ず上書きする（ここで消すと、背景へのドラッグで閉じなかったときに処理だけが失われる）
+    if (confirmOverwriteOutputButton) {
+      confirmOverwriteOutputButton.addEventListener("click", function () {
+        // 確認している間に別の処理が始まっていたら、閉じずに残す（終わってからそのまま承認できる）
+        if (window.notifyIfExclusiveJobBusy()) return;
+        const cb = pendingOverwriteCallback;
+        closeOverwriteOutputModal();
+        if (typeof cb === "function") cb();
+      });
+    }
+
+    /**
+     * PubMed_Output に現在の検索結果（または一時保管データ）が存在する場合は上書き確認モーダルを挟む
+     * @param {string} actionLabel - 実行する操作の説明（例: "被引用論文（Cited by）の探索"）
+     * @param {function(): void} onConfirm - 承認後の実行処理
+     */
+    function confirmOverwriteOutputIfNeeded(actionLabel, onConfirm) {
+      const existingCount = Math.max(
+        Array.isArray(appState.currentSearchResults)
+          ? appState.currentSearchResults.length
+          : 0,
+        cachedOutputCount || 0,
+      );
+      if (existingCount > 0 && overwriteOutputModal) {
+        pendingOverwriteCallback = onConfirm;
+        if (overwriteOutputMessageEl) {
+          overwriteOutputMessageEl.textContent = `現在の一時保管結果（PubMed_Output: ${existingCount}件）を上書きして「${actionLabel}」を実行します。よろしいですか？`;
+        }
+        overwriteOutputModal.classList.add("show");
+        return;
+      }
+      onConfirm();
+    }
+
+    /**
+     * eLink 芋づる式探索を始める（今の検索結果があれば、上書きの確認を挟む）。
+     * 別の処理を実行中なら、確認を出さずに待つよう案内する
+     * @param {string} pmid - 起点論文の PMID
+     * @param {string} mode - "similar" | "citedin" | "refs"
+     * @param {string} targetDb - 保存済み照合の対象 DB シート（無ければ ""）
+     * @param {function(): void} [onStarted] - 探索を開始したときに呼ぶ（確認でキャンセルしたときや、別の処理を実行中のときは呼ばない）
+     */
+    function startElinkSearch(pmid, mode, targetDb, onStarted) {
+      if (window.notifyIfExclusiveJobBusy()) return;
+      const modeMeta = window.getElinkModeMeta(mode);
+      const modeLabel = (modeMeta && modeMeta.label) || "関連論文";
+      confirmOverwriteOutputIfNeeded(
+        `PMID:${pmid} の${modeLabel}探索`,
+        function () {
+          // 「eLink で関連 PMID を探索 → 50 件ずつ書誌取得 → 確定」の段階実行
+          const started = runElinkPipeline(pmid, mode, modeLabel, targetDb);
+          if (started && typeof onStarted === "function") onStarted();
+        },
+      );
+    }
+    window.startElinkSearch = startElinkSearch; // html_js_search_history からも呼ぶ
+
+    // --- 詳細モーダルからの eLink 芋づる式探索（類似・被引用・参考文献） ---
+    if (modalElinkSection) {
+      modalElinkSection.addEventListener("click", function (event) {
+        const btn = event.target.closest(".modal-elink-btn");
+        if (!btn || !modalElinkSection.contains(btn)) return;
+        const mode = btn.getAttribute("data-elink-mode");
+        const pmid = window.getPaperPmid(window.getDisplayedPaper());
+        if (!pmid || !mode) {
+          window.showToast(
+            "error",
+            "探索不可",
+            "この論文には有効な PMID が無いため関連論文を探索できません。",
+          );
+          return;
+        }
+
+        // 検索フォームで選択中の DB シートを優先し、未選択かつ DB 画面閲覧中なら表示中 DB シートを引き継ぐ
+        const searchSelectedDb = databaseSheetInput
+          ? databaseSheetInput.value.trim()
+          : "";
+        const targetDb =
+          searchSelectedDb ||
+          (appState.currentPaperSource === "database"
+            ? appState.currentLoadedDatabaseSheet || ""
+            : "");
+
+        startElinkSearch(pmid, mode, targetDb);
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

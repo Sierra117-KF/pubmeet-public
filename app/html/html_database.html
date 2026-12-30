@@ -1,0 +1,1203 @@
+<!-- データベース管理ページ -->
+<div class="page" id="database-view">
+  <div class="page-header">
+    <h2><i class="fas fa-database page-icon-papers"></i> データベース管理</h2>
+    <p class="page-subtitle">
+      保存済み論文の高速検索・ソート・撤回情報の最新化・個別削除や他シートへのコピー/移動・引用エクスポート・アブストラクト翻訳を行えます。
+    </p>
+  </div>
+
+  <div class="section zone--papers db-workspace-section" id="db-workspace-section">
+    <div class="db-sheet-zone">
+      <!-- 上部ツールバー：シート選択 ＋ 更新 ＋ 新規作成 -->
+      <div class="db-selector-bar">
+        <div class="db-selector-main">
+          <label for="view-database-sheet" class="db-selector-label">
+            <i class="fas fa-table" aria-hidden="true"></i>
+            <span>データベースシート</span>
+          </label>
+          <div class="db-selector-controls">
+            <select id="view-database-sheet" class="form-control">
+              <option value="">-- シートを選択 --</option>
+              <!-- 選択肢はJSで動的に追加 -->
+            </select>
+            <button
+              type="button"
+              class="btn btn-outline db-reload-btn"
+              id="loadDatabaseButton"
+              title="選択中のシートを最新状態に再読み込み"
+              aria-label="選択中のシートを再読み込み"
+              disabled
+            >
+              <i class="fas fa-sync-alt" aria-hidden="true"></i>
+              <span class="db-reload-label">更新</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="db-selector-create">
+          <button
+            type="button"
+            class="btn btn-secondary"
+            id="openCreateSheetModalButton"
+          >
+            <i class="fas fa-plus-circle" aria-hidden="true"></i>
+            新規シート作成
+          </button>
+        </div>
+      </div>
+
+      <!-- 選択中シートのステータス＆アクションバー（シート選択時のみ表示） -->
+      <div class="db-sheet-banner" id="db-sheet-banner" style="display: none">
+        <div class="db-sheet-banner-info">
+          <div class="db-sheet-title-row">
+            <h3 class="db-sheet-title" id="db-active-sheet-name"></h3>
+          </div>
+          <div class="db-sheet-metrics">
+            <span class="badge badge-primary" id="db-papers-count">0件</span>
+            <span class="badge badge-pmc" id="db-papers-pmc-count"
+              >PMCあり 0件</span
+            >
+            <span
+              class="badge badge-danger"
+              id="db-papers-retraction-alert-badge"
+              style="display: none"
+              >撤回/懸念 0件</span
+            >
+            <span
+              class="badge badge-muted"
+              id="db-papers-unverified-badge"
+              style="display: none"
+              >撤回未確認 0件</span
+            >
+            <span
+              class="badge badge-warning"
+              id="db-papers-untranslated-count"
+              style="display: none"
+              >未翻訳 0件</span
+            >
+            <span
+              class="badge badge-muted"
+              id="db-papers-translated-badge"
+              style="display: none"
+            >
+              <i class="fas fa-check" aria-hidden="true"></i>
+              翻訳済み
+            </span>
+          </div>
+        </div>
+
+        <div class="db-sheet-actions">
+          <button
+            type="button"
+            class="btn btn-outline btn-md"
+            id="openTranslateModalButton"
+            disabled
+          >
+            <i class="fas fa-language" aria-hidden="true"></i>
+            アブストラクト翻訳
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-md"
+            id="openExportTableModalButton"
+            title="選択中のシートを Excel (.xlsx) / CSV 形式でダウンロード"
+            disabled
+          >
+            <i class="fas fa-download" aria-hidden="true"></i>
+            ダウンロード
+          </button>
+          <div class="db-more-menu" id="db-more-actions-wrap">
+            <button
+              type="button"
+              class="btn btn-outline btn-md db-more-btn"
+              id="dbMoreActionsButton"
+              aria-haspopup="menu"
+              aria-expanded="false"
+              aria-controls="db-more-actions-menu"
+              disabled
+            >
+              <span>その他</span>
+              <i
+                class="fas fa-chevron-down db-more-caret"
+                aria-hidden="true"
+              ></i>
+            </button>
+            <div
+              class="db-more-dropdown"
+              id="db-more-actions-menu"
+              role="menu"
+              hidden
+            >
+              <button
+                type="button"
+                class="db-more-item"
+                id="openExportCitationModalButton"
+                role="menuitem"
+                title="RIS / BibTeX / Vancouver 形式で引用を出力"
+                disabled
+              >
+                <i class="fas fa-file-export" aria-hidden="true"></i>
+                <span>引用エクスポート</span>
+              </button>
+              <button
+                type="button"
+                class="db-more-item"
+                id="refreshRetractionButton"
+                role="menuitem"
+                title="PubMedへ再照会して撤回情報・研究デザインを最新化"
+                disabled
+              >
+                <i class="fas fa-shield-alt" aria-hidden="true"></i>
+                <span>撤回情報を最新化</span>
+              </button>
+              <div class="db-more-divider" role="separator"></div>
+              <button
+                type="button"
+                class="db-more-item"
+                id="openCopySheetModalButton"
+                role="menuitem"
+                disabled
+              >
+                <i class="fas fa-copy" aria-hidden="true"></i>
+                <span>シートをコピー</span>
+              </button>
+              <button
+                type="button"
+                class="db-more-item"
+                id="openRenameSheetModalButton"
+                role="menuitem"
+                title="選択中のデータベースシートの名前を変更"
+                disabled
+              >
+                <i class="fas fa-pen-to-square" aria-hidden="true"></i>
+                <span>シート名を変更</span>
+              </button>
+              <button
+                type="button"
+                class="db-more-item db-more-item--danger"
+                id="deleteSheetButton"
+                role="menuitem"
+                title="選択中のデータベースシートを削除"
+                disabled
+              >
+                <i class="fas fa-trash-alt" aria-hidden="true"></i>
+                <span>シートを削除</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 論文一覧エリア -->
+    <div class="db-papers-area">
+      <!-- 高速検索・絞り込み・ソートパネル -->
+      <div class="db-filter-panel" id="db-filter-panel" style="display: none">
+        <div class="db-filter-row db-filter-row--primary">
+          <div class="db-search-input-wrap">
+            <i class="fas fa-search db-search-icon" aria-hidden="true"></i>
+            <input
+              type="text"
+              id="db-search-query"
+              class="form-control form-control-sm db-search-input"
+              placeholder="タイトル・著者・要約で検索"
+              title="タイトル・著者・ジャーナル・要約（日本語訳を含む）・検索ワードから探します。スペースで区切るとすべての語を含む論文に絞ります"
+              aria-label="データベース内キーワード検索"
+            />
+            <button
+              type="button"
+              class="db-search-clear-btn"
+              id="db-search-clear-btn"
+              aria-label="検索語をクリア"
+              style="display: none"
+            >
+              <i class="fas fa-times" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div class="db-filter-primary-controls">
+            <div class="db-sort-wrap">
+              <label for="db-sort-select" class="db-inline-label">並び順</label>
+              <select id="db-sort-select" class="form-control form-control-sm">
+                <option value="no_asc">No. 昇順</option>
+                <option value="no_desc">No. 降順</option>
+                <option value="year_desc">出版年 新しい順</option>
+                <option value="year_asc">出版年 古い順</option>
+                <option value="journal_asc">ジャーナル名順</option>
+              </select>
+            </div>
+            <button
+              type="button"
+              class="btn btn-outline btn-sm db-filter-toggle-btn"
+              id="db-filter-toggle-btn"
+              aria-expanded="false"
+              aria-controls="db-filter-advanced"
+            >
+              <i class="fas fa-sliders-h" aria-hidden="true"></i>
+              <span>絞り込み</span>
+              <span
+                class="filter-active-badge"
+                id="db-filter-active-count"
+                hidden
+              ></span>
+              <i
+                class="fas fa-chevron-down filter-toggle-caret"
+                aria-hidden="true"
+              ></i>
+            </button>
+            <button
+              type="button"
+              class="btn btn-outline btn-sm"
+              id="db-filter-reset-btn"
+              style="display: none"
+            >
+              <i class="fas fa-undo" aria-hidden="true"></i>
+              条件クリア
+            </button>
+          </div>
+        </div>
+
+        <div class="db-filter-advanced" id="db-filter-advanced" hidden>
+          <div class="db-filter-advanced-grid">
+            <div class="db-filter-group">
+              <span class="db-inline-label">発行年</span>
+              <div class="db-year-range-inputs">
+                <input
+                  type="text"
+                  id="db-filter-year-from"
+                  class="form-control form-control-sm db-year-input"
+                  inputmode="numeric"
+                  maxlength="4"
+                  autocomplete="off"
+                  placeholder="開始年"
+                  aria-label="発行年（開始）"
+                />
+                <span class="db-year-sep">〜</span>
+                <input
+                  type="text"
+                  id="db-filter-year-to"
+                  class="form-control form-control-sm db-year-input"
+                  inputmode="numeric"
+                  maxlength="4"
+                  autocomplete="off"
+                  placeholder="終了年"
+                  aria-label="発行年（終了）"
+                />
+              </div>
+            </div>
+
+            <div class="db-filter-group">
+              <label for="db-filter-pubtype" class="db-inline-label"
+                >研究デザイン</label
+              >
+              <select
+                id="db-filter-pubtype"
+                class="form-control form-control-sm"
+              >
+                <option value="">すべて</option>
+                <option value="Meta-Analysis">Meta-Analysis</option>
+                <option value="Systematic Review">Systematic Review</option>
+                <option value="RCT">RCT</option>
+                <option value="Clinical Trial">Clinical Trial</option>
+                <option value="Observational">Observational</option>
+                <option value="Guideline">Guideline</option>
+                <option value="Review">Review</option>
+                <option value="Case Report">Case Report</option>
+                <option value="Preprint">Preprint</option>
+                <option value="未分類 / 一般論文">未分類 / 一般論文</option>
+              </select>
+            </div>
+
+            <div class="db-filter-group">
+              <label for="db-filter-retraction" class="db-inline-label"
+                >撤回状態</label
+              >
+              <select
+                id="db-filter-retraction"
+                class="form-control form-control-sm"
+              >
+                <option value="">すべて</option>
+                <option value="flagged">警告あり（撤回・懸念・通知）</option>
+                <option value="retracted">撤回済みのみ</option>
+                <option value="unverified">撤回未確認のみ</option>
+                <option value="hide_retracted">撤回済みを隠す</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="db-filter-toggles-row">
+            <label
+              class="pmc-filter-toggle"
+              id="db-pmc-filter-toggle"
+              for="db-filter-pmc-only"
+            >
+              <input type="checkbox" id="db-filter-pmc-only" />
+              <span>PMC全文あり</span>
+            </label>
+            <label
+              class="pmc-filter-toggle"
+              id="db-untranslated-filter-toggle"
+              for="db-filter-untranslated-only"
+            >
+              <input type="checkbox" id="db-filter-untranslated-only" />
+              <span>未翻訳のみ</span>
+            </label>
+          </div>
+
+          <p class="db-filter-footnote">
+            <i class="fas fa-info-circle" aria-hidden="true"></i>
+            新着論文は MEDLINE の索引付けが完了しておらず、研究デザインが未付与（「未分類 / 一般論文」）の場合があります。
+          </p>
+        </div>
+      </div>
+
+      <!-- 一覧ヘッダー＆選択操作バー -->
+      <div
+        class="db-papers-toolbar"
+        id="db-papers-toolbar"
+        style="display: none"
+      >
+        <div class="db-papers-toolbar-title">
+          <i class="fas fa-list-ul" aria-hidden="true"></i>
+          <span>論文一覧</span>
+          <span class="db-papers-shown-text" id="db-papers-shown-text"></span>
+          <span
+            class="badge badge-primary"
+            id="db-selected-count-badge"
+            style="display: none"
+            >選択 0件</span
+          >
+        </div>
+        <div class="db-selection-controls">
+          <button
+            type="button"
+            class="btn btn-text btn-sm"
+            id="db-select-visible-btn"
+          >
+            <i class="fas fa-check-square" aria-hidden="true"></i>
+            一致全件を選択
+          </button>
+          <button
+            type="button"
+            class="btn btn-text btn-sm"
+            id="db-clear-selection-btn"
+            disabled
+          >
+            <i class="far fa-square" aria-hidden="true"></i>
+            選択解除
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            id="openTransferPapersModalButton"
+            disabled
+          >
+            <i class="fas fa-exchange-alt" aria-hidden="true"></i>
+            他シートへコピー/移動
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost-danger btn-sm"
+            id="openDeletePapersModalButton"
+            disabled
+          >
+            <i class="fas fa-trash" aria-hidden="true"></i>
+            選択論文を削除
+          </button>
+        </div>
+      </div>
+
+      <div class="results-preview db-papers-list" id="db-papers-list">
+        <!-- 論文カードまたは空状態はJSで動的に挿入 -->
+      </div>
+
+      <!-- 段階描画（50件単位）フッター -->
+      <div
+        class="db-pagination-bar"
+        id="db-pagination-bar"
+        style="display: none"
+      >
+        <span class="db-pagination-info" id="db-pagination-info"></span>
+        <div class="db-pagination-actions">
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            id="db-load-more-btn"
+          >
+            <i class="fas fa-chevron-down" aria-hidden="true"></i>
+            さらに50件を表示
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            id="db-show-all-btn"
+          >
+            すべて表示
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 画面下の操作バー（768px 以下）。.section の中には置かない（理由は html_search の #mobile-save-bar を参照） -->
+  <div
+    class="mobile-action-bar"
+    id="mobile-db-bar"
+    role="group"
+    aria-label="選択中の論文の操作"
+    hidden
+  >
+    <div class="mobile-action-bar-count">
+      <span id="mobile-db-count"></span>
+      <span class="mobile-action-bar-note" id="mobile-db-hidden-note"></span>
+    </div>
+    <div class="mobile-action-bar-buttons">
+      <button type="button" class="btn btn-outline" id="mobileTransferButton">
+        コピー/移動
+      </button>
+      <button type="button" class="btn btn-ghost-danger" id="mobileDeleteButton">
+        削除
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- 新規データベースシート作成モーダル -->
+<div
+  class="modal"
+  id="createSheetModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="create-sheet-modal-title"
+>
+  <div class="modal-content modal-content-sm">
+    <div class="modal-header">
+      <h3 id="create-sheet-modal-title">
+        <i class="fas fa-plus-circle modal-title-icon" aria-hidden="true"></i>
+        新しいデータベースシートを作成
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeCreateSheetModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <form id="create-sheet-form">
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="new-sheet-name">
+            新しいシート名
+            <span class="label-tag label-tag-required">必須</span>
+          </label>
+          <input
+            type="text"
+            id="new-sheet-name"
+            class="form-control"
+            placeholder="例: Diabetes_Research_DB"
+            required
+            data-modal-autofocus
+          />
+          <p class="modal-field-hint">
+            作成が完了すると、新しいシートが自動で選択されます。
+          </p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="cancelCreateSheetButton"
+        >
+          キャンセル
+        </button>
+        <button type="submit" class="btn btn-primary" id="confirmCreateSheetButton">
+          <i class="fas fa-plus-circle" aria-hidden="true"></i>
+          作成する
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- データベースシートコピーモーダル -->
+<div
+  class="modal"
+  id="copySheetModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="copy-sheet-modal-title"
+>
+  <div class="modal-content modal-content-sm">
+    <div class="modal-header">
+      <h3 id="copy-sheet-modal-title">
+        <i class="fas fa-copy modal-title-icon" aria-hidden="true"></i>
+        データベースシートをコピー
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeCopySheetModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <form id="copy-sheet-form">
+      <div class="modal-body">
+        <div class="modal-target-box">
+          <span class="modal-target-label">コピー元シート</span>
+          <strong class="modal-target-name" id="copy-source-sheet-label"
+            >シート名</strong
+          >
+        </div>
+        <div class="form-group">
+          <label for="copy-new-sheet-name">
+            新しいシート名
+            <span class="label-tag label-tag-required">必須</span>
+          </label>
+          <input
+            type="text"
+            id="copy-new-sheet-name"
+            class="form-control"
+            placeholder="例: Diabetes_Copy_JP"
+            required
+            data-modal-autofocus
+          />
+          <p class="modal-field-hint">
+            コピーが完了すると、新しいシートが自動で選択されます。
+          </p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="cancelCopySheetButton"
+        >
+          キャンセル
+        </button>
+        <button type="submit" class="btn btn-primary" id="confirmCopySheetButton">
+          <i class="fas fa-copy" aria-hidden="true"></i>
+          コピーを作成
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- データベースシート名変更モーダル -->
+<div
+  class="modal"
+  id="renameSheetModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="rename-sheet-modal-title"
+>
+  <div class="modal-content modal-content-sm">
+    <div class="modal-header">
+      <h3 id="rename-sheet-modal-title">
+        <i class="fas fa-pen-to-square modal-title-icon" aria-hidden="true"></i>
+        データベースシート名を変更
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeRenameSheetModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <form id="rename-sheet-form">
+      <div class="modal-body">
+        <div class="modal-target-box">
+          <span class="modal-target-label">現在のシート名</span>
+          <strong class="modal-target-name" id="rename-source-sheet-label"
+            >シート名</strong
+          >
+        </div>
+        <div class="form-group">
+          <label for="rename-new-sheet-name">
+            新しいシート名
+            <span class="label-tag label-tag-required">必須</span>
+          </label>
+          <input
+            type="text"
+            id="rename-new-sheet-name"
+            class="form-control"
+            placeholder="例: Diabetes_Research_DB"
+            required
+            data-modal-autofocus
+          />
+          <p class="modal-field-hint">
+            スプレッドシート上のシート名を変更します。過去の検索履歴に記録された当時のシート名は書き換わりません。
+          </p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="cancelRenameSheetButton"
+        >
+          キャンセル
+        </button>
+        <button
+          type="submit"
+          class="btn btn-primary"
+          id="confirmRenameSheetButton"
+        >
+          <i class="fas fa-pen-to-square" aria-hidden="true"></i>
+          名前を変更
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- アブストラクト翻訳確認モーダル -->
+<div
+  class="modal"
+  id="translateSheetModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="translate-sheet-modal-title"
+>
+  <div class="modal-content modal-content-md">
+    <div class="modal-header">
+      <h3 id="translate-sheet-modal-title">
+        <i class="fas fa-language modal-title-icon" aria-hidden="true"></i>
+        アブストラクトを日本語に翻訳
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeTranslateModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <form id="translate-sheet-form">
+      <div class="modal-body">
+        <div class="modal-target-box">
+          <div class="modal-target-header">
+            <span class="modal-target-label">対象シート</span>
+            <span class="modal-target-stat" id="translate-summary-stat"></span>
+          </div>
+          <strong class="modal-target-name" id="translate-target-sheet-name"
+            >シート名</strong
+          >
+        </div>
+
+        <p
+          class="modal-info-text modal-info-text--muted"
+          id="translate-no-target-note"
+          style="display: none"
+        >
+          <i class="fas fa-info-circle" aria-hidden="true"></i>
+          現在読み込まれているデータには未翻訳（英語）のアブストラクトが見つかりません。スプレッドシートを直接編集した場合は、先に「更新」を押してください。
+        </p>
+
+        <p
+          class="modal-warning-text"
+          id="translate-quota-warning-note"
+          style="display: none"
+        >
+          <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+          <span id="translate-quota-warning-text"></span>
+        </p>
+
+        <p class="modal-footnote">
+          <i class="fas fa-clock" aria-hidden="true"></i>
+          訳がすでに保存されている論文と、C 列がすでに日本語の論文はスキップされます。12 件ずつ翻訳して保存するので、中断しても再実行で続きから翻訳できます。
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="cancelTranslateButton"
+        >
+          キャンセル
+        </button>
+        <button
+          type="submit"
+          class="btn btn-primary"
+          id="confirmTranslateButton"
+        >
+          <i class="fas fa-language" aria-hidden="true"></i>
+          翻訳を実行
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 削除確認モーダル -->
+<div
+  class="modal"
+  id="deleteSheetModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="delete-sheet-modal-title"
+>
+  <div class="modal-content modal-content-sm">
+    <div class="modal-header">
+      <h3 id="delete-sheet-modal-title">
+        <i
+          class="fas fa-trash-alt modal-title-icon modal-title-icon--danger"
+          aria-hidden="true"
+        ></i>
+        データベースシートの削除
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeDeleteModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p>
+        本当に「<strong id="delete-sheet-name">シート名</strong>」を削除しますか？
+      </p>
+      <p class="modal-warning-text">
+        <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+        この操作は元に戻せません。必要なデータがある場合は、先に「コピー」でバックアップを作成してください。
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-outline" id="cancelDeleteButton">
+        キャンセル
+      </button>
+      <button type="button" class="btn btn-danger" id="confirmDeleteButton">
+        <i class="fas fa-trash-alt" aria-hidden="true"></i>
+        削除する
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- 個別論文 削除確認モーダル -->
+<div
+  class="modal"
+  id="deletePapersModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="delete-papers-modal-title"
+>
+  <div class="modal-content modal-content-sm">
+    <div class="modal-header">
+      <h3 id="delete-papers-modal-title">
+        <i
+          class="fas fa-trash modal-title-icon modal-title-icon--danger"
+          aria-hidden="true"
+        ></i>
+        選択した論文の削除
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeDeletePapersModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p>
+        「<strong id="delete-papers-sheet-name">シート名</strong>」から、選択中の
+        <strong id="delete-papers-count">0</strong> 件の論文を削除しますか？
+      </p>
+      <p
+        class="modal-warning-text"
+        id="delete-papers-hidden-note"
+        style="display: none"
+      >
+        <i class="fas fa-eye-slash" aria-hidden="true"></i>
+        <span id="delete-papers-hidden-text"></span>
+      </p>
+      <p class="modal-warning-text">
+        <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+        この操作は元に戻せません。スプレッドシート上の該当行が削除されます。
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button
+        type="button"
+        class="btn btn-outline"
+        id="cancelDeletePapersButton"
+      >
+        キャンセル
+      </button>
+      <button
+        type="button"
+        class="btn btn-danger"
+        id="confirmDeletePapersButton"
+      >
+        <i class="fas fa-trash" aria-hidden="true"></i>
+        削除を実行
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- 個別論文 他シートへコピー／移動モーダル -->
+<div
+  class="modal"
+  id="transferPapersModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="transfer-papers-modal-title"
+>
+  <div class="modal-content modal-content-md">
+    <div class="modal-header">
+      <h3 id="transfer-papers-modal-title">
+        <i class="fas fa-exchange-alt modal-title-icon" aria-hidden="true"></i>
+        選択した論文を他シートへコピー / 移動
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeTransferPapersModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <form id="transfer-papers-form">
+      <div class="modal-body">
+        <div class="modal-target-box">
+          <div class="modal-target-header">
+            <span class="modal-target-label">元シート</span>
+            <span class="modal-target-stat" id="transfer-papers-count-badge"
+              >0件</span
+            >
+          </div>
+          <strong class="modal-target-name" id="transfer-source-sheet-label"
+            >シート名</strong
+          >
+        </div>
+        <p
+          class="modal-info-text"
+          id="transfer-papers-hidden-note"
+          style="display: none"
+        >
+          <i class="fas fa-eye-slash" aria-hidden="true"></i>
+          <span id="transfer-papers-hidden-text"></span>
+        </p>
+
+        <div class="form-group">
+          <label class="db-modal-group-label">操作モード</label>
+          <div class="transfer-mode-group">
+            <label class="transfer-mode-option" for="transfer-mode-copy">
+              <input
+                type="radio"
+                name="transfer-mode"
+                id="transfer-mode-copy"
+                value="copy"
+                checked
+              />
+              <span>
+                <strong>コピー</strong>（元シートにも残す）
+              </span>
+            </label>
+            <label class="transfer-mode-option" for="transfer-mode-move">
+              <input
+                type="radio"
+                name="transfer-mode"
+                id="transfer-mode-move"
+                value="move"
+              />
+              <span>
+                <strong>移動</strong>（転記後に元シートから削除）
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="transfer-target-sheet">
+            転記先のデータベースシート
+            <span class="label-tag label-tag-required">必須</span>
+          </label>
+          <select id="transfer-target-sheet" class="form-control" required>
+            <option value="">-- シートを選択 --</option>
+          </select>
+          <p class="modal-field-hint">
+            研究デザイン・撤回情報（拡張列）も転記先へ自動で引き継がれます。同一 PMID の論文は重複登録されません。
+          </p>
+        </div>
+
+        <div
+          class="transfer-duplicate-option"
+          id="transfer-duplicate-option-box"
+          style="display: none"
+        >
+          <label
+            class="transfer-duplicate-checkbox-label"
+            for="transfer-delete-duplicate"
+          >
+            <input type="checkbox" id="transfer-delete-duplicate" />
+            <span>
+              <strong>移動先に保存済みの論文も元シートから削除する</strong>
+              <small>
+                既定（OFF）ではデータ消失を防ぐため、移動先と重複する論文はスキップして元シートに残します。
+              </small>
+            </span>
+          </label>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="cancelTransferPapersButton"
+        >
+          キャンセル
+        </button>
+        <button
+          type="submit"
+          class="btn btn-primary"
+          id="confirmTransferPapersButton"
+        >
+          <i class="fas fa-exchange-alt" aria-hidden="true"></i>
+          <span id="confirmTransferPapersLabel">コピーを実行</span>
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 引用エクスポートモーダル（RIS / BibTeX / Vancouver） -->
+<div
+  class="modal"
+  id="exportCitationModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="export-citation-modal-title"
+>
+  <div class="modal-content modal-content-lg">
+    <div class="modal-header">
+      <h3 id="export-citation-modal-title">
+        <i class="fas fa-file-export modal-title-icon" aria-hidden="true"></i>
+        引用エクスポート（RIS / BibTeX / Vancouver）
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeExportCitationModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body export-citation-body">
+      <div class="export-options-grid">
+        <div class="form-group">
+          <label for="export-citation-scope">出力対象</label>
+          <select id="export-citation-scope" class="form-control form-control-sm">
+            <option value="selected">選択中の論文</option>
+            <option value="visible">現在の絞り込み結果</option>
+            <option value="all">シート全件</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="export-citation-format">フォーマット</label>
+          <select id="export-citation-format" class="form-control form-control-sm">
+            <option value="ris">RIS (.ris) — Zotero / EndNote / Mendeley / Rayyan</option>
+            <option value="bibtex">BibTeX (.bib) — LaTeX / JabRef</option>
+            <option value="vancouver">Vancouver — 論文 References 貼り付け用</option>
+          </select>
+        </div>
+        <div class="export-generate-action">
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            id="generateCitationButton"
+          >
+            <i class="fas fa-sync-alt" aria-hidden="true"></i>
+            書誌を取得して生成
+          </button>
+        </div>
+      </div>
+
+      <p class="modal-field-hint export-citation-hint">
+        PMID のある論文は PubMed から正確な著者構造（姓・名・団体著者）・巻・号・ページ・ISSN を再取得して生成します（100 件ごとに分割取得）。取得済み書誌はキャッシュされるため、フォーマット切替は即座に反映されます。
+      </p>
+
+      <p
+        class="modal-info-text modal-info-text--muted"
+        id="export-citation-fallback-note"
+        style="display: none"
+      >
+        <i class="fas fa-info-circle" aria-hidden="true"></i>
+        <span id="export-citation-fallback-note-text"></span>
+      </p>
+
+      <div class="form-group export-preview-group">
+        <div class="export-preview-header">
+          <label for="export-citation-preview">生成プレビュー</label>
+          <span class="export-preview-stat" id="export-citation-stat"></span>
+        </div>
+        <textarea
+          id="export-citation-preview"
+          class="form-control export-citation-textarea"
+          rows="12"
+          readonly
+          placeholder="「書誌を取得して生成」を押すと、ここに引用テキストが表示されます。"
+        ></textarea>
+      </div>
+    </div>
+    <div class="modal-footer export-citation-footer">
+      <button
+        type="button"
+        class="btn btn-outline"
+        id="cancelExportCitationButton"
+      >
+        閉じる
+      </button>
+      <div class="export-citation-primary-actions">
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="downloadCitationButton"
+          disabled
+          title="ファイルとしてダウンロードを試行します（環境によってはクリップボードコピーをご利用ください）"
+        >
+          <i class="fas fa-download" aria-hidden="true"></i>
+          ダウンロード
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          id="copyExportCitationButton"
+          disabled
+        >
+          <i class="fas fa-copy" aria-hidden="true"></i>
+          <span>クリップボードにコピー</span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- CSV / Excel 出力モーダル（ブラウザ内で生成してダウンロード） -->
+<div
+  class="modal"
+  id="exportTableModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="export-table-modal-title"
+>
+  <div class="modal-content modal-content-md">
+    <div class="modal-header">
+      <h3 id="export-table-modal-title">
+        <i class="fas fa-download modal-title-icon" aria-hidden="true"></i>
+        ダウンロード
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeExportTableModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="modal-target-box">
+        <div class="modal-target-header">
+          <span class="modal-target-label">対象シート</span>
+          <span class="modal-target-stat" id="export-table-stat"></span>
+        </div>
+        <strong class="modal-target-name" id="export-table-sheet-name"
+          >シート名</strong
+        >
+      </div>
+
+      <div class="export-table-grid">
+        <div class="form-group">
+          <label for="export-table-scope">出力対象</label>
+          <select id="export-table-scope" class="form-control form-control-sm">
+            <option value="all">シート全件</option>
+            <option value="visible">現在の絞り込み結果</option>
+            <option value="selected">選択中の論文</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label for="export-table-order">並び順</label>
+          <select id="export-table-order" class="form-control form-control-sm">
+            <option value="sheet">シートの行順</option>
+            <option value="current">画面の並び順</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="export-table-csv-mode">CSV の形式</label>
+        <select id="export-table-csv-mode" class="form-control form-control-sm">
+          <option value="excel">Excel で開く（UTF-8 BOM 付き・数式化を防止）</option>
+          <option value="plain">R / Python などで読む（UTF-8 BOM なし・値をそのまま）</option>
+        </select>
+        <p class="modal-field-hint">
+          Excel 用は、先頭が = + - @ の文字列に ' を付けて数式として実行されないようにします。.xlsx は常に文字列として保存するため、この設定の影響を受けません。
+        </p>
+      </div>
+
+      <div class="export-table-filename">
+        <span class="modal-target-label">ファイル名</span>
+        <code id="export-table-filename-preview"></code>
+      </div>
+
+      <p class="modal-footnote">
+        <i class="fas fa-info-circle" aria-hidden="true"></i>
+        <span>
+          読み込み済みのデータからブラウザ内でファイルを作るため、サーバーとの通信なしですぐに保存されます。スプレッドシートに手動で追加した独自の列は含まれません。保存が始まらない場合は「TSV コピー」で Excel の A1 セルへ貼り付けられます。
+        </span>
+      </p>
+    </div>
+    <div class="modal-footer export-citation-footer">
+      <button
+        type="button"
+        class="btn btn-outline"
+        id="cancelExportTableButton"
+      >
+        閉じる
+      </button>
+      <div class="export-citation-primary-actions">
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="copyExportTableTsvButton"
+          title="タブ区切りテキストをクリップボードへコピー（Excel にそのまま貼り付け可能）"
+        >
+          <i class="fas fa-copy" aria-hidden="true"></i>
+          <span>TSV コピー</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline"
+          id="downloadExportTableCsvButton"
+        >
+          <i class="fas fa-file-csv" aria-hidden="true"></i>
+          CSV (.csv)
+        </button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          id="downloadExportTableXlsxButton"
+        >
+          <i class="fas fa-file-excel" aria-hidden="true"></i>
+          Excel (.xlsx)
+        </button>
+      </div>
+    </div>
+  </div>
+</div>

@@ -1,0 +1,1202 @@
+<script>
+  // ============================================================
+  // html_js_lib_core.html
+  // 責務: 純粋関数の基礎（プレースホルダー・抄録/翻訳判定・構造化抄録・発行年・撤回・研究デザイン、
+  //       チャンクの逐次実行、排他ジョブ、チャンク翻訳の集計、モーダルのフォーカス閉じ込めの判定）
+  //       検索ページ・データベース管理ページ・共通処理（html_js_main）の全部から使う
+  //
+  // - html_js_lib_* は DOM に一切依存しない純粋関数群。html_index.html で html_js_state・html_js_main より前に
+  //   core → papers → search → export の順に include する（読み込み時に他ファイルの関数は呼ばない）
+  // - tools/tests/harness.mjs の loadFrontendLib() が html_index.html の include 順で
+  //   軽量なモック window 上の vm に読み込み、単体テストする（DOM API を参照しないこと）
+  // - ファイル全体を IIFE で包み、非公開の定数・関数はファイル内に閉じる。
+  //   他ファイルから使うものだけを window.xxx に置く（字下げはファイル全体の IIFE の分は増やさない）
+  // ============================================================
+  (function () {
+
+  /**
+   * 欠損プレースホルダーの既定値（初期データ埋め込み失敗時のフォールバック用）
+   * 正常時は getInitialAppState().placeholders（js_config.js の PLACEHOLDER_VALUES）で上書きされる。
+   */
+  const DEFAULT_PLACEHOLDER_VALUES = {
+    TITLE: "No Title",
+    ABSTRACT: "No Abstract",
+    ABSTRACT_TEXT: "No Abstract Text",
+    YEAR: "No Year",
+    JOURNAL: "No Journal",
+    AUTHORS: "Unknown Author",
+    EMPTY_ABSTRACT_MARKERS: ["No Abstract", "No Abstract Text"],
+  };
+
+  /** サーバーから共有されたプレースホルダー設定 */
+  window.appPlaceholders = {
+    TITLE: DEFAULT_PLACEHOLDER_VALUES.TITLE,
+    ABSTRACT: DEFAULT_PLACEHOLDER_VALUES.ABSTRACT,
+    ABSTRACT_TEXT: DEFAULT_PLACEHOLDER_VALUES.ABSTRACT_TEXT,
+    YEAR: DEFAULT_PLACEHOLDER_VALUES.YEAR,
+    JOURNAL: DEFAULT_PLACEHOLDER_VALUES.JOURNAL,
+    AUTHORS: DEFAULT_PLACEHOLDER_VALUES.AUTHORS,
+    EMPTY_ABSTRACT_MARKERS:
+      DEFAULT_PLACEHOLDER_VALUES.EMPTY_ABSTRACT_MARKERS.slice(),
+  };
+
+  /**
+   * サーバー（getInitialAppState）から受け取ったプレースホルダー定数を反映する
+   * @param {object|null|undefined} placeholders
+   */
+  window.applyPlaceholderConfig = function (placeholders) {
+    if (!placeholders || typeof placeholders !== "object") return;
+    const markers = Array.isArray(placeholders.EMPTY_ABSTRACT_MARKERS)
+      ? placeholders.EMPTY_ABSTRACT_MARKERS.map(function (m) {
+          return String(m || "").trim();
+        }).filter(Boolean)
+      : DEFAULT_PLACEHOLDER_VALUES.EMPTY_ABSTRACT_MARKERS.slice();
+
+    window.appPlaceholders = {
+      TITLE: placeholders.TITLE || DEFAULT_PLACEHOLDER_VALUES.TITLE,
+      ABSTRACT: placeholders.ABSTRACT || DEFAULT_PLACEHOLDER_VALUES.ABSTRACT,
+      ABSTRACT_TEXT:
+        placeholders.ABSTRACT_TEXT || DEFAULT_PLACEHOLDER_VALUES.ABSTRACT_TEXT,
+      YEAR: placeholders.YEAR || DEFAULT_PLACEHOLDER_VALUES.YEAR,
+      JOURNAL: placeholders.JOURNAL || DEFAULT_PLACEHOLDER_VALUES.JOURNAL,
+      AUTHORS: placeholders.AUTHORS || DEFAULT_PLACEHOLDER_VALUES.AUTHORS,
+      EMPTY_ABSTRACT_MARKERS:
+        markers.length > 0
+          ? markers
+          : DEFAULT_PLACEHOLDER_VALUES.EMPTY_ABSTRACT_MARKERS.slice(),
+    };
+  };
+
+  /**
+   * 件数の上限の既定値（初期データ埋め込み失敗時のフォールバック用）
+   * 正常時は getInitialAppState().limits（js_config.js の PUBMED_MAX_RESULTS / DB_MAX_PAPERS /
+   * DB_LOAD_CHUNK_SIZE）で上書きされる。サーバーの定数との一致は回帰テストが確かめる。
+   */
+  const DEFAULT_APP_LIMITS = {
+    maxSearchResults: 500,
+    maxDbPapers: 1000,
+    dbLoadChunkSize: 250,
+  };
+
+  /** サーバーから共有された件数の上限（getAppLimits で読む） */
+  let appLimits = Object.assign({}, DEFAULT_APP_LIMITS);
+
+  /**
+   * サーバー（getInitialAppState）から受け取った件数の上限を反映する
+   * 正の整数の値だけを採用し、不正な値や欠けた値は既定値に戻す。
+   * @param {object|null|undefined} limits
+   */
+  window.applyAppLimits = function (limits) {
+    const src = limits && typeof limits === "object" ? limits : {};
+    const next = {};
+    Object.keys(DEFAULT_APP_LIMITS).forEach(function (key) {
+      const v = src[key];
+      next[key] =
+        typeof v === "number" && Number.isInteger(v) && v > 0
+          ? v
+          : DEFAULT_APP_LIMITS[key];
+    });
+    appLimits = next;
+  };
+
+  /**
+   * 件数の上限を返す（画面が上限を知る唯一の手段。呼び出し側が書き換えても内部は変わらないようコピーを返す）
+   * @returns {{ maxSearchResults: number, maxDbPapers: number, dbLoadChunkSize: number }}
+   */
+  window.getAppLimits = function () {
+    return Object.assign({}, appLimits);
+  };
+
+  /**
+   * 値が指定プレースホルダー相当または空かを判定する
+   * 引用整形（html_js_lib_papers）から使うため公開する。プレースホルダーの既定値はこのファイルが持つ
+   * @param {any} value
+   * @param {string} placeholderKey
+   * @returns {boolean}
+   */
+  window.isPlaceholderField = function (value, placeholderKey) {
+    const trimmed = String(value || "").trim();
+    if (!trimmed) return true;
+    const cfg = window.appPlaceholders || DEFAULT_PLACEHOLDER_VALUES;
+    const marker = cfg[placeholderKey] || DEFAULT_PLACEHOLDER_VALUES[placeholderKey];
+    return marker ? trimmed.toLowerCase() === String(marker).toLowerCase() : false;
+  };
+
+  /**
+   * アブストラクトが実質的に空（未入力・非文字列・欠損プレースホルダー）かを判定する
+   * @param {any} text - アブストラクトの値
+   * @param {object} [placeholders] - 判定に使うプレースホルダー定義（省略時は window.appPlaceholders）
+   * @returns {boolean}
+   */
+  window.isEmptyAbstract = function (text, placeholders) {
+    if (text === null || text === undefined || typeof text !== "string") {
+      return true;
+    }
+    const trimmed = text.trim();
+    if (trimmed === "") return true;
+    const cfg = placeholders || window.appPlaceholders || DEFAULT_PLACEHOLDER_VALUES;
+    const markers = Array.isArray(cfg.EMPTY_ABSTRACT_MARKERS)
+      ? cfg.EMPTY_ABSTRACT_MARKERS
+      : DEFAULT_PLACEHOLDER_VALUES.EMPTY_ABSTRACT_MARKERS;
+    const lower = trimmed.toLowerCase();
+    for (let i = 0; i < markers.length; i++) {
+      if (lower === String(markers[i]).trim().toLowerCase()) return true;
+    }
+    return false;
+  };
+
+  /**
+   * 表示・コピー用のアブストラクト文字列を返す（空または欠損プレースホルダーなら ""）
+   * @param {any} text
+   * @param {object} [placeholders]
+   * @returns {string}
+   */
+  window.normalizeDisplayAbstract = function (text, placeholders) {
+    if (window.isEmptyAbstract(text, placeholders)) return "";
+    return String(text).trim();
+  };
+
+  /**
+   * アブストラクトが英語未翻訳（翻訳対象）かを判定する（js_db_translation.js の needsTranslation と同一基準）
+   * C 列が空・欠損プレースホルダーでなく、日本語の文字を含まず、PM_AbstractJa（保存済みの訳）が空のとき真。
+   * 日本語の文字は、かな・カナ・漢字だけ（全角の記号・英数字・空白は英文抄録にも出てくるので数えない）。
+   * @param {any} text - アブストラクト文字列（C 列）
+   * @param {any} [abstractJa] - 保存済みの日本語訳（PM_AbstractJa。無ければ省略してよい）
+   * @param {object} [placeholders]
+   * @returns {boolean}
+   */
+  window.needsAbstractTranslation = function (text, abstractJa, placeholders) {
+    if (window.isEmptyAbstract(text, placeholders)) return false;
+    if (
+      abstractJa !== undefined &&
+      abstractJa !== null &&
+      String(abstractJa).trim() !== ""
+    ) {
+      return false;
+    }
+    return !/[\u3041-\u3096\u30A1-\u30FA\u3400-\u4DBF\u4E00-\u9FFF\uFF66-\uFF9F]/.test(text);
+  };
+
+  /**
+   * 論文オブジェクトからシートに保存済みの日本語訳（PM_AbstractJa）を取り出す
+   * 空・欠損プレースホルダー・論文が無いときは ""。検索結果の論文も、一括翻訳で訳が入っていれば返す。
+   * @param {object} paper - 論文オブジェクト
+   * @param {object} [placeholders]
+   * @returns {string}
+   */
+  window.getSavedAbstractTranslation = function (paper, placeholders) {
+    if (!paper || typeof paper !== "object") return "";
+    return window.normalizeDisplayAbstract(paper.PM_AbstractJa, placeholders);
+  };
+
+  /**
+   * テキストが主に日本語（翻訳済み抄録など）かを判定する
+   * 英文の中に数語の日本語（漢方名や地名など）が混じる程度では誤判定しないよう、
+   * 空白を除いた文字数に対してひらがな・カタカナ・漢字が 20% 以上ある場合のみ真を返す。
+   * @param {any} text - 判定対象の文字列
+   * @param {object} [placeholders] - プレースホルダー定義（省略時は window.appPlaceholders）
+   * @returns {boolean}
+   */
+  window.looksJapaneseText = function (text, placeholders) {
+    if (window.isEmptyAbstract(text, placeholders)) return false;
+    const compact = String(text).replace(/\s+/g, "");
+    if (!compact) return false;
+    const matches = compact.match(
+      /[\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uFF65-\uFF9F]/g,
+    );
+    if (!matches) return false;
+    return matches.length / compact.length >= 0.2;
+  };
+
+  /**
+   * 詳細モーダル 1 件対訳のメモリキャッシュ用キーを作る
+   * PMID があれば PMID、無ければ正規化済みの抄録文字列を返す（どちらも無ければ空文字）。
+   * @param {object} paper - 論文オブジェクト
+   * @param {object} [placeholders] - プレースホルダー定義（省略時は window.appPlaceholders）
+   * @returns {string}
+   */
+  window.buildSingleTranslationCacheKey = function (paper, placeholders) {
+    if (!paper || typeof paper !== "object") return "";
+    const pmid = window.getPaperPmid(paper);
+    if (pmid) return pmid;
+    return window.normalizeDisplayAbstract(paper.Abstract, placeholders);
+  };
+
+  /**
+   * 詳細モーダル 1 件対訳でシート保存に使う行照合キー（translateSingleAbstract の target）を作る
+   * - database で paper.No が空でなければそれを使い、それ以外は「0 以上の整数 index + 1」を使う
+   * - PMID があれば { pmid, no }、無ければ Title があれば { no, title } を返す（どちらも無ければ null）
+   * @param {object} paper - 論文オブジェクト
+   * @param {string} source - "search" | "database"
+   * @param {number} index - 一覧内の添字（0 始まり）
+   * @returns {{ pmid: string, no: string } | { no: string, title: string } | null}
+   */
+  window.buildSingleTranslationTarget = function (paper, source, index) {
+    if (!paper || typeof paper !== "object") return null;
+    const validIndex =
+      typeof index === "number" && Number.isInteger(index) && index >= 0
+        ? index
+        : 0;
+    const hasPaperNo =
+      source === "database" &&
+      paper.No !== undefined &&
+      paper.No !== null &&
+      String(paper.No).trim() !== "";
+    const noStr = hasPaperNo ? String(paper.No).trim() : String(validIndex + 1);
+    const pmid = window.getPaperPmid(paper);
+    if (pmid) {
+      return { pmid: pmid, no: noStr };
+    }
+    const title =
+      paper.Title !== undefined && paper.Title !== null
+        ? String(paper.Title).trim()
+        : "";
+    if (title) {
+      return { no: noStr, title: title };
+    }
+    return null;
+  };
+
+  /**
+   * 構造化抄録の 1 行がセクションの始まり（`[ラベル] 本文`）なら、ラベルと本文を返す
+   * 規則は parseStructuredAbstract の説明を参照。
+   * @param {string} line
+   * @returns {{ label: string, body: string }|null}
+   */
+  function matchStructuredAbstractHeader(line) {
+    const text = String(line || "").replace(/^\s+/, "");
+    let match = text.match(/^\[([^\[\]]{1,40})\]([\s\S]*)$/);
+    let isFullWidthBracket = false;
+    if (!match) {
+      match =
+        text.match(/^［([^［］]{1,40})］([\s\S]*)$/) ||
+        text.match(/^【([^【】]{1,40})】([\s\S]*)$/);
+      isFullWidthBracket = Boolean(match);
+    }
+    if (!match) return null;
+
+    const label = match[1].trim();
+    const rest = match[2];
+    const body = rest.trim();
+    if (!label || !body) return null;
+    // [1] や [2, 3] などの参照番号は見出しにしない
+    if (/^[\d\s,\-‐-―、，]+$/.test(label)) return null;
+
+    const isJapaneseLabel = /[぀-ヿ㐀-䶿一-鿿]/.test(label);
+    if (isFullWidthBracket && !isJapaneseLabel) return null;
+    // 英語ラベルは "]" の後の空白を必須にする（"[COVID-19]-related ..." のような本文を見出しにしない）
+    if (!isJapaneseLabel && !/^\s/.test(rest)) return null;
+
+    return { label: label, body: body };
+  }
+
+  /**
+   * 構造化抄録の文字列をセクション配列へ分割する
+   * - 行頭が `[` で始まり、40 文字以内で `]` が閉じ、その後に空白が続く行をセクションの始まりとみなす
+   * - 英語ラベル（`[METHODS]` 等）だけでなく、翻訳済みのラベル（`[背景]` 等）も同じ規則で扱う。
+   *   ただし機械翻訳は和文の前後の空白を落としたり括弧を全角にしたりするため、ラベルにかな・漢字を含む場合に限り
+   *   `]` の後の空白を省略でき、全角の `［…］` `【…】` も受け付ける
+   * - 数字・カンマ・ハイフンだけのラベル（`[1]` `[2, 3]` などの参照番号）は行頭でもセクションにしない
+   * - ラベルの無い行は直前のセクションの本文に連結する（先頭がラベル無しなら `label: null` のセクションになる）
+   * - 空の抄録やプレースホルダー（`isEmptyAbstract`）のときは空配列を返す
+   *
+   * @param {any} text - アブストラクト文字列
+   * @param {object} [placeholders] - 判定に使うプレースホルダー定義（省略時は window.appPlaceholders）
+   * @returns {Array<{ label: string|null, body: string }>}
+   */
+  window.parseStructuredAbstract = function (text, placeholders) {
+    if (window.isEmptyAbstract(text, placeholders)) return [];
+
+    const normalized = String(text).replace(/\r\n?/g, "\n");
+    const rawLines = normalized.split("\n");
+    const sections = [];
+
+    for (let i = 0; i < rawLines.length; i++) {
+      const header = matchStructuredAbstractHeader(rawLines[i]);
+      if (header) {
+        sections.push({
+          label: header.label,
+          lines: [header.body],
+        });
+        continue;
+      }
+
+      const trimmedLine = rawLines[i].trim();
+      if (sections.length === 0) {
+        if (!trimmedLine) continue;
+        sections.push({
+          label: null,
+          lines: [trimmedLine],
+        });
+      } else {
+        sections[sections.length - 1].lines.push(trimmedLine);
+      }
+    }
+
+    const result = [];
+    for (let i = 0; i < sections.length; i++) {
+      const lines = sections[i].lines;
+      while (lines.length > 0 && lines[0] === "") lines.shift();
+      while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+      const body = lines.join("\n");
+      if (!body) continue;
+      result.push({
+        label: sections[i].label,
+        body: body,
+      });
+    }
+
+    return result;
+  };
+
+  /**
+   * 出版年の値を 4 桁の整数年へ正規化する（ソート・範囲フィルタ共通）
+   * 数値 2024、"2024"、ISO 日付文字列 "2024-01-15T00:00:00.000Z"、"Spring 2023" 等に対応。
+   * タイムゾーン付き ISO 日時文字列（例: JST 1/1 0時の "2023-12-31T15:00:00.000Z"）は
+   * Date として解釈し、指定タイムゾーン（省略時はブラウザのローカルタイムゾーン）で年を求める。
+   * "No Year" や解釈不能な値は null を返す。
+   * @param {any} value
+   * @param {string} [timeZone] - タイムゾーン（省略時は実行環境のローカルタイムゾーン）
+   * @returns {number|null}
+   */
+  window.normalizePublicationYear = function (value, timeZone) {
+    if (value === null || value === undefined || value === "") return null;
+    if (typeof value === "number") {
+      return Number.isInteger(value) && value >= 1000 && value <= 9999
+        ? value
+        : null;
+    }
+    const str = String(value).trim();
+    if (!str) return null;
+
+    // タイムゾーン付き ISO 日時文字列（Z または +HH:MM / -HH:MM）はタイムゾーンを考慮して年を抽出する
+    if (/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(str)) {
+      const parsed = new Date(str);
+      if (!isNaN(parsed.getTime())) {
+        if (timeZone) {
+          try {
+            const yearStr = new Intl.DateTimeFormat("en-US", {
+              timeZone: timeZone,
+              year: "numeric",
+            }).format(parsed);
+            const y = parseInt(yearStr, 10);
+            if (!isNaN(y) && y >= 1000 && y <= 9999) return y;
+          } catch (_err) {
+            // 無効なタイムゾーン時はローカル年へフォールバック
+          }
+        }
+        return parsed.getFullYear();
+      }
+    }
+
+    // 先頭 4 桁（"2024", "2024-01-15" 等）を優先し、無ければ単語境界の 4 桁年号を探す
+    const headMatch = str.match(/^(\d{4})(?:\D|$)/);
+    if (headMatch) return parseInt(headMatch[1], 10);
+    const anyMatch = str.match(/\b((?:1[89]|20|21)\d{2})\b/);
+    return anyMatch ? parseInt(anyMatch[1], 10) : null;
+  };
+
+  /**
+   * 撤回ステータスと確認日から画面表示用の状態を決定する
+   * - "retracted": 撤回された論文本体
+   * - "concern": 懸念表明あり
+   * - "retraction_notice": 撤回通知記事そのもの
+   * - "unverified": 状態・確認日とも空（既存 10 列シート等の未確認行）
+   * - "verified_clear": 確認済み・異常なし
+   *
+   * @param {any} status - PM_RetractionStatus の値
+   * @param {any} checkedAt - PM_RetractionCheckedAt の値
+   * @returns {"retracted"|"concern"|"retraction_notice"|"unverified"|"verified_clear"}
+   */
+  window.resolveRetractionDisplayState = function (status, checkedAt) {
+    const normalized = String(status || "").trim().toLowerCase();
+    if (normalized === "retracted") return "retracted";
+    if (normalized === "concern") return "concern";
+    if (normalized === "retraction_notice") return "retraction_notice";
+    const checked = String(checkedAt || "").trim();
+    return checked ? "verified_clear" : "unverified";
+  };
+
+  /**
+   * 詳細モーダルの出版年の横に出す撤回情報バッジの表示内容を組み立てる
+   * 撤回はまれなので本文は「YYYY-MM-DD 撤回 / 確認」と端的にし、詳しい説明はツールチップ（title）へ回す。
+   * 確認日が空のとき（シートで撤回ステータスだけを手入力した行など）は日付を省いた文言にする。
+   *
+   * @param {any} status - PM_RetractionStatus の値
+   * @param {any} checkedAt - PM_RetractionCheckedAt の値
+   * @returns {{ state: string, modifier: string, icon: string, label: string, title: string }}
+   *   modifier は CSS の修飾クラス名（`modal-retraction-badge--xxx` の xxx）、icon は Font Awesome のクラス名
+   */
+  window.buildRetractionBadgeMeta = function (status, checkedAt) {
+    const state = window.resolveRetractionDisplayState(status, checkedAt);
+    const checked = String(checkedAt || "").trim();
+    const withDate = function (text) {
+      return checked ? checked + " " + text : text;
+    };
+    const asOf = checked ? "（" + checked + " 確認時点）" : "";
+    if (state === "retracted") {
+      return {
+        state: state,
+        modifier: "retracted",
+        icon: "fas fa-exclamation-triangle",
+        label: withDate("撤回"),
+        title: "この論文は PubMed 上で撤回されています" + asOf + "。引用・採用しないでください。",
+      };
+    }
+    if (state === "concern") {
+      return {
+        state: state,
+        modifier: "concern",
+        icon: "fas fa-exclamation-circle",
+        label: withDate("懸念表明"),
+        title: "この論文には懸念表明（Expression of Concern）が出されています" + asOf + "。引用前に PubMed で最新状況を確認してください。",
+      };
+    }
+    if (state === "retraction_notice") {
+      return {
+        state: state,
+        modifier: "notice",
+        icon: "fas fa-info-circle",
+        label: withDate("撤回通知"),
+        title: "これは他論文の撤回を知らせる通知記事（Retraction Notice）です" + asOf + "。",
+      };
+    }
+    if (state === "unverified") {
+      return {
+        state: state,
+        modifier: "unverified",
+        icon: "fas fa-question-circle",
+        label: "撤回未確認",
+        title: "撤回情報が未確認です。データベース管理画面の「撤回情報を最新化」で確認できます。",
+      };
+    }
+    return {
+      state: state,
+      modifier: "clear",
+      icon: "fas fa-check",
+      label: withDate("確認"),
+      title: "撤回情報なし" + asOf + "。引用前に PubMed で最新情報を確認してください。",
+    };
+  };
+
+  /**
+   * PM_PubTypes（"; " 区切り）を正規化された研究デザイン区分配列（優先度順・重複なし）へ分類する
+   * 該当する研究デザインが無い（"Journal Article" のみ・空等）場合は ["未分類 / 一般論文"] を返す。
+   * @param {any} pubTypesStr
+   * @returns {Array<string>}
+   */
+  window.classifyPublicationTypes = function (pubTypesStr) {
+    const raw = String(pubTypesStr || "").trim();
+    if (!raw) return ["未分類 / 一般論文"];
+    const tokens = raw
+      .split(/\s*;\s*/)
+      .map(function (t) {
+        return t.trim().toLowerCase();
+      })
+      .filter(Boolean);
+    if (tokens.length === 0) return ["未分類 / 一般論文"];
+
+    const hasExact = function (target) {
+      return tokens.indexOf(target) !== -1;
+    };
+    const hasPrefix = function (prefix) {
+      return tokens.some(function (t) {
+        return t === prefix || t.indexOf(prefix + ",") === 0 || t.indexOf(prefix + " ") === 0;
+      });
+    };
+
+    const categories = [];
+    if (hasExact("meta-analysis")) categories.push("Meta-Analysis");
+    if (hasExact("systematic review")) categories.push("Systematic Review");
+    if (hasExact("randomized controlled trial")) categories.push("RCT");
+    if (
+      hasExact("clinical trial") ||
+      hasExact("controlled clinical trial") ||
+      hasPrefix("clinical trial, phase") ||
+      hasExact("pragmatic clinical trial")
+    ) {
+      categories.push("Clinical Trial");
+    }
+    if (
+      hasExact("observational study") ||
+      hasExact("comparative study") ||
+      hasExact("multicenter study")
+    ) {
+      categories.push("Observational");
+    }
+    if (hasExact("practice guideline") || hasExact("guideline")) {
+      categories.push("Guideline");
+    }
+    if (hasExact("review")) categories.push("Review");
+    if (hasExact("case reports")) categories.push("Case Report");
+    if (hasExact("preprint")) categories.push("Preprint");
+
+    return categories.length > 0 ? categories : ["未分類 / 一般論文"];
+  };
+
+  /**
+   * 配列を指定サイズのチャンク配列へ分割する
+   * @param {Array<any>} items
+   * @param {number} [chunkSize=100]
+   * @returns {any[][]}
+   */
+  window.splitIntoChunks = function (items, chunkSize) {
+    const list = Array.isArray(items) ? items : [];
+    const size = Math.max(1, Math.floor(Number(chunkSize) || 100));
+    const chunks = [];
+    for (let i = 0; i < list.length; i += size) {
+      chunks.push(list.slice(i, i + size));
+    }
+    return chunks;
+  };
+
+  /**
+   * チャンク実行の進捗表示テキストを生成する
+   * @param {number} processedCount - 処理済み件数
+   * @param {number} totalCount - 総件数
+   * @param {number} currentBatch - 現在のバッチ番号（1 始まり）
+   * @param {number} totalBatches - 総バッチ数
+   * @returns {string}
+   */
+  window.formatChunkProgressText = function (
+    processedCount,
+    totalCount,
+    currentBatch,
+    totalBatches,
+  ) {
+    return (
+      "処理中... " +
+      processedCount +
+      " / " +
+      totalCount +
+      " 件 (" +
+      currentBatch +
+      "/" +
+      totalBatches +
+      " バッチ)"
+    );
+  };
+
+  /**
+   * 対象配列をチャンク分割して逐次実行する DOM 非依存ランナー
+   * - 並列送信せず 1 バッチずつ逐次実行する
+   * - エラー発生時は最初のエラーで即座に後続チャンクを停止し、onError → onComplete を 1 回だけ呼ぶ
+   * - キャンセル要求時は現在実行中のバッチ完了後に停止し、部分結果を onComplete へ渡す
+   *
+   * @param {Array<any>} items - 処理対象配列
+   * @param {object} opts
+   * @param {number} [opts.chunkSize=100]
+   * @param {function(Array<any>, object, {resolve: function, reject: function}): void} opts.executeChunk
+   * @param {function(object): void} [opts.onProgress]
+   * @param {function(any, object): void} [opts.onChunkSuccess]
+   * @param {function(string, object): void} [opts.onError]
+   * @param {function(object): void} [opts.onComplete]
+   * @param {number} [opts.delayMs=0] - バッチ間クールダウン（ミリ秒）。次のバッチがあるときだけ待つ（最終バッチ後は待たない）。
+   *   待機中に requestCancel() されたらタイマーを解除して即座に中断完了とする
+   * @param {function(function(): void, number): any} [opts.setTimer] - 待機タイマー（省略時は setTimeout。テスト用に差し替え可能）
+   * @param {function(any): void} [opts.clearTimer] - 待機タイマーの解除（省略時は clearTimeout）
+   * @returns {{ requestCancel: function(): void, isCancelled: function(): boolean }}
+   */
+  window.runSequentialChunks = function (items, opts) {
+    const o = opts || {};
+    const list = Array.isArray(items) ? items : [];
+    const chunks = window.splitIntoChunks(list, o.chunkSize || 100);
+    const totalCount = list.length;
+    const totalBatches = chunks.length;
+    const responses = [];
+    const delayMs = Math.max(0, Math.floor(Number(o.delayMs) || 0));
+    // vm 上のテストには setTimeout が無いため、存在するときだけ既定のタイマーとして使う
+    const setTimer =
+      typeof o.setTimer === "function"
+        ? o.setTimer
+        : typeof setTimeout === "function"
+          ? function (fn, ms) {
+              return setTimeout(fn, ms);
+            }
+          : null;
+    const clearTimer =
+      typeof o.clearTimer === "function"
+        ? o.clearTimer
+        : typeof clearTimeout === "function"
+          ? function (handle) {
+              clearTimeout(handle);
+            }
+          : function () {};
+
+    let completedCount = 0;
+    let completedBatches = 0;
+    let cancelRequested = false;
+    let stoppedEarly = false;
+    let finished = false;
+    // バッチ間クールダウン中のタイマー（null なら待機していない）
+    let waitHandle = null;
+    let waiting = false;
+
+    const buildSummary = function (extra) {
+      return Object.assign(
+        {
+          completedCount: completedCount,
+          totalCount: totalCount,
+          completedBatches: completedBatches,
+          totalBatches: totalBatches,
+          cancelled: false,
+          stoppedEarly: false,
+          error: null,
+          errorResponse: null,
+          responses: responses.slice(),
+        },
+        extra || {},
+      );
+    };
+
+    const finish = function (summary) {
+      if (finished) return;
+      finished = true;
+      if (typeof o.onComplete === "function") {
+        try {
+          o.onComplete(summary);
+        } catch (completeErr) {
+          console.error("チャンク完了コールバックでエラー:", completeErr);
+        }
+      }
+    };
+
+    const failWithError = function (errorMessage, errorResponse) {
+      if (finished) return;
+      const msg = errorMessage || "チャンク処理中にエラーが発生しました。";
+      const summary = buildSummary({
+        error: msg,
+        errorResponse: errorResponse || null,
+      });
+      if (typeof o.onError === "function") {
+        try {
+          o.onError(msg, summary);
+        } catch (errHandlerErr) {
+          console.error("チャンクエラーハンドラでエラー:", errHandlerErr);
+        }
+      }
+      finish(summary);
+    };
+
+    const notifyProgress = function (meta) {
+      if (typeof o.onProgress !== "function") return;
+      try {
+        o.onProgress(meta);
+      } catch (progressErr) {
+        console.error("チャンク進捗表示の更新中にエラー:", progressErr);
+      }
+    };
+
+    const controller = {
+      requestCancel: function () {
+        cancelRequested = true;
+        // クールダウン待機中なら次のバッチを待たずに即座に中断完了とする
+        if (waiting) {
+          waiting = false;
+          clearTimer(waitHandle);
+          waitHandle = null;
+          runNext();
+        }
+      },
+      isCancelled: function () {
+        return cancelRequested;
+      },
+    };
+
+    if (totalBatches === 0) {
+      finish(buildSummary());
+      return controller;
+    }
+
+    if (typeof o.executeChunk !== "function") {
+      failWithError("チャンク実行関数が指定されていません。");
+      return controller;
+    }
+
+    let batchIndex = 0;
+
+    const runNext = function () {
+      if (finished) return;
+      // 全バッチ完了を先に判定する（最終バッチ実行中に中断が押されても、全件完了していれば正常完了）
+      if (batchIndex >= totalBatches) {
+        finish(buildSummary({ stoppedEarly: stoppedEarly }));
+        return;
+      }
+      if (stoppedEarly) {
+        finish(buildSummary({ stoppedEarly: true }));
+        return;
+      }
+      if (cancelRequested) {
+        finish(buildSummary({ cancelled: true }));
+        return;
+      }
+
+      const currentIdx = batchIndex;
+      const chunkItems = chunks[currentIdx];
+      const meta = {
+        batchIndex: currentIdx,
+        currentBatch: currentIdx + 1,
+        totalBatches: totalBatches,
+        chunkSize: chunkItems.length,
+        processedCount: completedCount,
+        totalCount: totalCount,
+        percent:
+          totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 100,
+      };
+
+      notifyProgress(meta);
+
+      let settled = false;
+      const callbacks = {
+        resolve: function (response) {
+          if (settled || finished) return;
+          settled = true;
+          responses.push(response);
+          completedBatches++;
+          completedCount += chunkItems.length;
+          batchIndex++;
+
+          const afterMeta = {
+            batchIndex: currentIdx,
+            currentBatch: currentIdx + 1,
+            totalBatches: totalBatches,
+            chunkSize: chunkItems.length,
+            processedCount: completedCount,
+            totalCount: totalCount,
+            percent:
+              totalCount > 0
+                ? Math.round((completedCount / totalCount) * 100)
+                : 100,
+          };
+          if (typeof o.onChunkSuccess === "function") {
+            try {
+              const keepGoing = o.onChunkSuccess(response, afterMeta);
+              if (keepGoing === false) {
+                stoppedEarly = true;
+              }
+            } catch (cbErr) {
+              // 呼び出し側コールバックの例外でモーダル・ロックが固まらないよう、エラー終了へ遷移させる
+              failWithError(
+                cbErr && cbErr.message ? cbErr.message : String(cbErr),
+              );
+              return;
+            }
+          }
+          notifyProgress(afterMeta);
+          // 次のバッチがあるときだけクールダウンを挟む（レート制限保護）
+          if (
+            delayMs > 0 &&
+            setTimer &&
+            batchIndex < totalBatches &&
+            !cancelRequested &&
+            !stoppedEarly
+          ) {
+            waiting = true;
+            waitHandle = setTimer(function () {
+              if (!waiting) return;
+              waiting = false;
+              waitHandle = null;
+              runNext();
+            }, delayMs);
+            return;
+          }
+          runNext();
+        },
+        reject: function (errorMessage, errorResponse) {
+          if (settled || finished) return;
+          settled = true;
+          failWithError(errorMessage, errorResponse);
+        },
+      };
+
+      try {
+        o.executeChunk(chunkItems, meta, callbacks);
+      } catch (err) {
+        callbacks.reject(err && err.message ? err.message : String(err));
+      }
+    };
+
+    runNext();
+    return controller;
+  };
+
+  // ============================================================
+  // 排他ジョブ管理（右下進捗カードの純粋ロジック部分）
+  // ============================================================
+
+  /**
+   * 経過秒数を進捗カード用の短い文字列にする
+   * @param {number} seconds - 経過秒数
+   * @returns {string} 例: "12秒" / "1分05秒" / "1時間02分"
+   */
+  window.formatElapsedSeconds = function (seconds) {
+    const total = Math.max(0, Math.floor(Number(seconds) || 0));
+    if (total < 60) return total + "秒";
+    const pad2 = function (n) {
+      return n < 10 ? "0" + n : String(n);
+    };
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    if (hours > 0) return hours + "時間" + pad2(minutes) + "分";
+    return minutes + "分" + pad2(total % 60) + "秒";
+  };
+
+  /**
+   * 進捗率を 0〜100 の整数に丸める。数値として解釈できないときは null（進捗バーを出さない）
+   * @param {any} value
+   * @returns {number|null}
+   */
+  window.normalizeProgressPercent = function (value) {
+    if (value === null || value === undefined || value === "") return null;
+    const num = Number(value);
+    if (!isFinite(num)) return null;
+    return Math.min(100, Math.max(0, Math.round(num)));
+  };
+
+  /**
+   * 排他ジョブ実行中に別の排他ジョブが要求されたときの待機案内文を作る
+   * @param {string} label - 実行中ジョブの表示名
+   * @returns {string}
+   */
+  window.buildExclusiveJobBusyMessage = function (label) {
+    const name = String(label || "").trim() || "別の処理";
+    return (
+      "現在「" +
+      name +
+      "」を実行中です。完了または中断までしばらくお待ちください。"
+    );
+  };
+
+  /**
+   * アプリ全体で同時 1 件だけ実行できる排他ジョブの状態を管理する（DOM 非依存）
+   * - begin: 実行中のジョブが無ければ取得して { ok: true, job } を返す。
+   *   実行中なら { ok: false, activeJob, message, shouldNotify } を返す
+   *   （同じ案内を noticeIntervalMs 以内に繰り返すときは shouldNotify が false になり、連打でトーストが積み上がらない）
+   * - finish: 取得時の id が実行中ジョブと一致するときだけ解放する（古いトークンで新しいジョブを解放しない）
+   * @param {object} [options]
+   * @param {function(): number} [options.now] - 現在時刻（ミリ秒）。テスト用に差し替え可能
+   * @param {number} [options.noticeIntervalMs=1500] - 同一待機案内の抑止間隔
+   * @returns {{
+   *   begin: function(object): object,
+   *   finish: function(number): boolean,
+   *   getActive: function(): object|null,
+   *   isRunning: function(): boolean,
+   *   getElapsedSeconds: function(): number
+   * }}
+   */
+  window.createExclusiveJobManager = function (options) {
+    const o = options || {};
+    const now =
+      typeof o.now === "function"
+        ? o.now
+        : function () {
+            return Date.now();
+          };
+    const noticeIntervalMs =
+      typeof o.noticeIntervalMs === "number" && o.noticeIntervalMs >= 0
+        ? o.noticeIntervalMs
+        : 1500;
+    let active = null;
+    let seq = 0;
+    let lastNoticeMessage = "";
+    let lastNoticeAt = 0;
+
+    const snapshot = function (job) {
+      return job
+        ? {
+            id: job.id,
+            key: job.key,
+            label: job.label,
+            startedAt: job.startedAt,
+          }
+        : null;
+    };
+
+    return {
+      begin: function (spec) {
+        const s = spec || {};
+        if (active) {
+          const message = window.buildExclusiveJobBusyMessage(active.label);
+          const t = now();
+          const shouldNotify = !(
+            lastNoticeMessage === message &&
+            t - lastNoticeAt < noticeIntervalMs
+          );
+          if (shouldNotify) {
+            lastNoticeMessage = message;
+            lastNoticeAt = t;
+          }
+          return {
+            ok: false,
+            activeJob: snapshot(active),
+            message: message,
+            shouldNotify: shouldNotify,
+          };
+        }
+        seq++;
+        const key = String(s.key || "");
+        active = {
+          id: seq,
+          key: key,
+          label: String(s.label || key || "処理"),
+          startedAt: now(),
+        };
+        lastNoticeMessage = "";
+        return { ok: true, job: snapshot(active) };
+      },
+      finish: function (id) {
+        if (!active || active.id !== id) return false;
+        active = null;
+        return true;
+      },
+      getActive: function () {
+        return snapshot(active);
+      },
+      isRunning: function () {
+        return active !== null;
+      },
+      getElapsedSeconds: function () {
+        if (!active) return 0;
+        return Math.max(0, Math.floor((now() - active.startedAt) / 1000));
+      },
+    };
+  };
+
+  // ============================================================
+  // チャンク翻訳の進捗・件数上限の警告・完了通知の集計（DOM 非依存）
+  // ============================================================
+
+  /**
+   * チャンク翻訳の進捗文言（例: "アブストラクト翻訳: 24 / 85 件 (28%) [2/8 バッチ]"）
+   * @param {object} meta - runSequentialChunks の onProgress に渡る meta
+   * @returns {string}
+   */
+  window.formatTranslationProgressText = function (meta) {
+    const m = meta || {};
+    return (
+      "アブストラクト翻訳: " +
+      window.formatCountProgressText(m.processedCount, m.totalCount) +
+      " [" +
+      (Number(m.currentBatch) || 0) +
+      "/" +
+      (Number(m.totalBatches) || 0) +
+      " バッチ]"
+    );
+  };
+
+  /**
+   * チャンク翻訳の各バッチ応答（translateAbstractsChunk の data）を合算する
+   * @param {object|null} acc - これまでの合計（null なら 0 から）
+   * @param {object} data - 今回のバッチの data
+   * @returns {{ translatedCount: number, skippedCount: number, errorCount: number, abortedCount: number, notFoundCount: number }}
+   */
+  window.mergeTranslationChunkStats = function (acc, data) {
+    const keys = [
+      "translatedCount",
+      "skippedCount",
+      "errorCount",
+      "abortedCount",
+      "notFoundCount",
+    ];
+    const base = acc || {};
+    const d = data || {};
+    const out = {};
+    keys.forEach(function (k) {
+      out[k] =
+        Math.max(0, Math.floor(Number(base[k]) || 0)) +
+        Math.max(0, Math.floor(Number(d[k]) || 0));
+    });
+    return out;
+  };
+
+  /**
+   * 翻訳開始前に 1 日あたりの利用上限（クォータ）の注意文を出す対象件数の目安
+   * 個人アカウントの LanguageApp.translate 上限目安（1 日 5,000 回）と長文分割を考慮したしきい値。
+   */
+  window.TRANSLATION_QUOTA_WARNING_THRESHOLD = 1000;
+
+  /**
+   * 翻訳対象件数が日次上限の事前注意を出す目安を超えているかを判定する
+   * @param {number} targetCount - 未翻訳の対象件数
+   * @returns {boolean}
+   */
+  window.shouldWarnTranslationQuota = function (targetCount) {
+    const count = Math.max(0, Math.floor(Number(targetCount) || 0));
+    return count > window.TRANSLATION_QUOTA_WARNING_THRESHOLD;
+  };
+
+  /**
+   * 翻訳対象件数が多いときの事前注意文を組み立てる（目安以下なら空文字）
+   * @param {number} targetCount - 未翻訳の対象件数
+   * @returns {string}
+   */
+  window.buildTranslationQuotaWarningMessage = function (targetCount) {
+    if (!window.shouldWarnTranslationQuota(targetCount)) return "";
+    const count = Math.floor(Number(targetCount) || 0);
+    return (
+      "未翻訳が " +
+      count.toLocaleString("ja-JP") +
+      " 件あります。Google Apps Script の翻訳は 1 日あたりの上限（個人アカウント目安 5,000 回）があるため、途中で上限に達する可能性があります。上限に達した場合も翻訳済みの分は保存され、翌日以降に続きから再開できます。"
+    );
+  };
+
+  /**
+   * チャンク翻訳の完了通知（トースト）の内容を組み立てる
+   * @param {object} stats - mergeTranslationChunkStats の合計
+   * @param {object} opts
+   * @param {number} opts.targetCount - 準備時点の翻訳対象件数
+   * @param {number} opts.processedCount - チャンクとして処理を終えた件数
+   * @param {boolean} [opts.cancelled=false] - 中断したか
+   * @param {boolean} [opts.failed=false] - エラーで止まったか
+   * @param {boolean} [opts.quotaExceeded=false] - 日次翻訳上限（クォータ）に達して打ち切ったか
+   * @param {string} [opts.retryLabel="アブストラクト翻訳"] - 続きから翻訳する案内に出すボタン名
+   * @param {string} [opts.savedSuffix=""] - 1 件以上翻訳したとき、翻訳件数の文の直後に添える文
+   *   （検索結果では「保存すると訳も引き継がれる」旨を渡す）
+   * @returns {{ type: string, title: string, message: string, remainingCount: number }}
+   */
+  window.buildTranslationSummary = function (stats, opts) {
+    const s = window.mergeTranslationChunkStats(null, stats);
+    const o = opts || {};
+    const targetCount = Math.max(0, Math.floor(Number(o.targetCount) || 0));
+    const processed = Math.max(0, Math.floor(Number(o.processedCount) || 0));
+    const retryLabel =
+      typeof o.retryLabel === "string" && o.retryLabel.trim()
+        ? o.retryLabel.trim()
+        : "アブストラクト翻訳";
+    const savedSuffix = typeof o.savedSuffix === "string" ? o.savedSuffix : "";
+    // 未処理のバッチ分に、処理したが翻訳できなかった分（エラー・打ち切り）を足したものが再実行で翻訳される件数
+    const remainingCount =
+      Math.max(0, targetCount - processed) + s.errorCount + s.abortedCount;
+
+    if (o.quotaExceeded) {
+      const quotaParts = ["本日の翻訳上限に達しました。"];
+      if (s.translatedCount > 0) {
+        quotaParts.push(
+          s.translatedCount + "件のアブストラクトを翻訳して保存しました。" + savedSuffix,
+        );
+      }
+      if (s.notFoundCount > 0) {
+        quotaParts.push(
+          "処理中に行が削除・変更され見つからなかったものが " +
+            s.notFoundCount +
+            " 件ありました。",
+        );
+      }
+      if (remainingCount > 0) {
+        quotaParts.push(
+          "明日以降に残り " + remainingCount + " 件を翻訳してください。",
+        );
+      } else {
+        quotaParts.push("明日以降に再度お試しください。");
+      }
+      return {
+        type: "warning",
+        title: "本日の翻訳上限に達しました",
+        message: quotaParts.join(""),
+        remainingCount: remainingCount,
+      };
+    }
+
+    const parts = [
+      s.translatedCount +
+        "件のアブストラクトを翻訳しました。" +
+        (s.translatedCount > 0 ? savedSuffix : ""),
+    ];
+    if (s.errorCount + s.abortedCount > 0) {
+      parts.push(
+        "翻訳できなかったものが " + (s.errorCount + s.abortedCount) + " 件あります。",
+      );
+    }
+    if (s.notFoundCount > 0) {
+      parts.push(
+        "処理中に行が削除・変更され見つからなかったものが " + s.notFoundCount + " 件ありました。",
+      );
+    }
+    if ((o.cancelled || o.failed || s.errorCount + s.abortedCount > 0) && remainingCount > 0) {
+      parts.push(
+        "残り " +
+          remainingCount +
+          " 件は、もう一度「" +
+          retryLabel +
+          "」を実行すると続きから翻訳します。",
+      );
+    }
+    let type = "success";
+    let title = "翻訳完了";
+    if (o.failed) {
+      type = "error";
+      title = "翻訳を中止";
+    } else if (o.cancelled) {
+      type = "warning";
+      title = "翻訳を中断";
+    } else if (s.errorCount + s.abortedCount > 0 || s.notFoundCount > 0) {
+      type = "warning";
+      title = "翻訳完了（一部未処理）";
+    }
+    return {
+      type: type,
+      title: title,
+      message: parts.join(" "),
+      remainingCount: remainingCount,
+    };
+  };
+
+  // ============================================================
+  // モーダルのフォーカス閉じ込め（キー処理の判定部分。DOM 操作は html_js_main の initModalFocusTrap）
+  // ============================================================
+
+  /**
+   * モーダル内の操作要素の候補から、Tab キーで止まる要素の添字だけを選ぶ
+   * ブラウザの Tab 移動と同じく、同じ name のラジオボタンは 1 つの停止位置とし、
+   * チェック済みのもの（無ければグループの先頭）だけを残す。
+   * @param {Array<{radioName?: string, checked?: boolean}>} items - 候補（DOM 順）。ラジオ以外は radioName を空にする
+   * @returns {number[]} 残す候補の添字（昇順）
+   */
+  window.pickTabbableIndices = function (items) {
+    const list = Array.isArray(items) ? items : [];
+    const keepByGroup = Object.create(null);
+    list.forEach(function (item, idx) {
+      const name = item && item.radioName ? String(item.radioName) : "";
+      if (!name) return;
+      if (!(name in keepByGroup)) {
+        keepByGroup[name] = idx;
+      } else if (item.checked && !list[keepByGroup[name]].checked) {
+        keepByGroup[name] = idx;
+      }
+    });
+    const result = [];
+    list.forEach(function (item, idx) {
+      const name = item && item.radioName ? String(item.radioName) : "";
+      if (!name || keepByGroup[name] === idx) result.push(idx);
+    });
+    return result;
+  };
+
+  /**
+   * Tab / Shift+Tab を押したときに、モーダル内のどの要素へフォーカスを移すかを決める
+   * 端（先頭で Shift+Tab、末尾で Tab）とフォーカスがモーダルの外にあるときだけ移動先を返し、
+   * それ以外はブラウザ既定の移動に任せる（ラジオグループ内の挙動などを壊さないため）。
+   * @param {number} count - Tab で止まる要素の数
+   * @param {number} currentIndex - 現在フォーカスしている要素の添字（モーダル外・該当なしは -1）
+   * @param {boolean} shiftKey - Shift+Tab なら true
+   * @returns {{ action: "default" } | { action: "focus", index: number } | { action: "container" }}
+   *   default: 既定の移動に任せる / focus: index の要素へ移す / container: 操作要素が無いのでモーダル本体に留める
+   */
+  window.resolveModalTabTarget = function (count, currentIndex, shiftKey) {
+    const n = Math.max(0, Math.floor(Number(count) || 0));
+    if (n === 0) return { action: "container" };
+    const cur = Number.isInteger(currentIndex) ? currentIndex : -1;
+    if (cur < 0 || cur >= n) {
+      return { action: "focus", index: shiftKey ? n - 1 : 0 };
+    }
+    if (shiftKey && cur === 0) return { action: "focus", index: n - 1 };
+    if (!shiftKey && cur === n - 1) return { action: "focus", index: 0 };
+    return { action: "default" };
+  };
+
+  // 読み込み完了の番兵（必ずファイル末尾に置く）。
+  // このファイルが構文エラー等で末尾まで実行されなかったことを html_js_main の初期化処理で検知するために使う。
+  // ファイル名は文字列で持つ（GAS はコメントを除去して配信するが、文字列は残るので失敗したファイルを特定できる）。
+  window.pubmeetLibLoadedParts = (window.pubmeetLibLoadedParts || []).concat("html_js_lib_core");
+  })();
+</script>

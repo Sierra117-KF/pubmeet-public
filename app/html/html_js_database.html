@@ -1,0 +1,1449 @@
+<script>
+  // ============================================================
+  // html_js_database.html
+  // 責務: データベース一覧（シート一覧と選択リスト・シートの読み込み・絞り込み/ソート・50 件ずつの段階描画・
+  //       選択状態・一覧のイベント委譲）
+  //
+  // - DB の状態（appState.currentDatabasePapers / currentLoadedDatabaseSheet / databaseSheetNames /
+  //   selectedDbPaperIndices）を書き換えるのはこのファイルだけ。絞り込み・段階描画の状態はこのファイルの中だけで使う
+  // - シートと論文への書き込み操作は html_js_database_actions、引用/表の出力は html_js_database_export
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // --- データベース一覧の段階描画（このファイルの中だけで使う状態） ---
+  const DB_RENDER_PAGE_SIZE = 50;
+  // 描画する件数の上限（「さらに50件」で増える）と、描画済みの件数
+  let dbRenderLimit = DB_RENDER_PAGE_SIZE;
+  let dbRenderedCount = 0;
+  // 画面下の操作バー（スマホ幅）。html_js_main の初期化処理が、このファイルの DOMContentLoaded より先に
+  // updateDatabaseSelectionToolbar を呼ぶことがあるので、用意できるまでは null
+  let dbActionBar = null;
+  // シート一覧を一度も取得できていないか（「シートがまだ無い」と区別する）
+  let isSheetListUnavailable = false;
+
+  // ※ needsAbstractTranslation / normalizeDisplayAbstract / filterAndSortPapers は html_js_lib_core.html / html_js_lib_papers.html に定義
+
+  /**
+   * 論文配列の件数・PMC件数・未翻訳件数・撤回関連件数を集計する
+   * 欠損プレースホルダー（"No Abstract" / "No Abstract Text" 等）は未翻訳件数・アブストラクト有無から除外する。
+   * @param {Array<object>} papers
+   * @returns {{
+   *   total: number,
+   *   pmcCount: number,
+   *   untranslatedCount: number,
+   *   hasAnyAbstract: boolean,
+   *   retractedCount: number,
+   *   concernCount: number,
+   *   noticeCount: number,
+   *   flaggedCount: number,
+   *   unverifiedCount: number
+   * }}
+   */
+  window.getDatabasePaperStats = function (papers) {
+    const list = papers || [];
+    let pmcCount = 0;
+    let untranslatedCount = 0;
+    let hasAnyAbstract = false;
+    let retractedCount = 0;
+    let concernCount = 0;
+    let noticeCount = 0;
+    let unverifiedCount = 0;
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      if (window.hasPmcFullText(p)) pmcCount++;
+      const abs = window.normalizeDisplayAbstract(p && p.Abstract);
+      if (abs) {
+        hasAnyAbstract = true;
+        if (window.needsAbstractTranslation(abs, p && p.PM_AbstractJa)) {
+          untranslatedCount++;
+        }
+      }
+      const rState = window.resolveRetractionDisplayState(
+        p && p.PM_RetractionStatus,
+        p && p.PM_RetractionCheckedAt,
+      );
+      if (rState === "retracted") retractedCount++;
+      else if (rState === "concern") concernCount++;
+      else if (rState === "retraction_notice") noticeCount++;
+      else if (rState === "unverified") unverifiedCount++;
+    }
+    return {
+      total: list.length,
+      pmcCount: pmcCount,
+      untranslatedCount: untranslatedCount,
+      hasAnyAbstract: hasAnyAbstract,
+      retractedCount: retractedCount,
+      concernCount: concernCount,
+      noticeCount: noticeCount,
+      flaggedCount: retractedCount + concernCount + noticeCount,
+      unverifiedCount: unverifiedCount,
+    };
+  };
+
+  /**
+   * フィルタ条件が 1 つでも有効か判定する
+   * @returns {boolean}
+   */
+  window.hasActiveDatabaseFilters = function () {
+    const f = appState.dbFilterState || {};
+    return Boolean(
+      String(f.query || "").trim() ||
+        String(f.yearFrom || "").trim() ||
+        String(f.yearTo || "").trim() ||
+        String(f.pubType || "").trim() ||
+        f.pmcOnly ||
+        f.untranslatedOnly ||
+        String(f.retractionFilter || "").trim(),
+    );
+  };
+
+  /**
+   * DB の折りたたみ領域（絞り込み）内で有効な条件数を返す
+   * @returns {number}
+   */
+  function countActiveDatabaseAdvancedFilters() {
+    const f = appState.dbFilterState || {};
+    let count = 0;
+    if (String(f.yearFrom || "").trim() || String(f.yearTo || "").trim()) count++;
+    if (String(f.pubType || "").trim()) count++;
+    if (String(f.retractionFilter || "").trim()) count++;
+    if (f.pmcOnly) count++;
+    if (f.untranslatedOnly) count++;
+    return count;
+  }
+
+  /**
+   * DB の絞り込みパネル開閉状態とボタン表示を同期する
+   * @param {boolean} isOpen
+   */
+  function setDatabaseAdvancedFilterOpen(isOpen) {
+    const panel = document.getElementById("db-filter-advanced");
+    const toggleBtn = document.getElementById("db-filter-toggle-btn");
+    if (panel) panel.hidden = !isOpen;
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      toggleBtn.classList.toggle("is-open", isOpen);
+    }
+  }
+
+  /**
+   * DB の絞り込み開閉ボタン上の有効件数バッジと強調状態を更新する
+   */
+  function syncDatabaseAdvancedFilterUI() {
+    const count = countActiveDatabaseAdvancedFilters();
+    const toggleBtn = document.getElementById("db-filter-toggle-btn");
+    const badge = document.getElementById("db-filter-active-count");
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("is-active", count > 0);
+    }
+    if (badge) {
+      badge.textContent = count > 0 ? String(count) : "";
+      badge.hidden = count === 0;
+    }
+  }
+
+  /**
+   * シートバナーの「その他 ▾」メニュー開閉状態とボタン表示を同期する
+   * @param {boolean} isOpen
+   */
+  function setDbMoreMenuOpen(isOpen) {
+    const menu = document.getElementById("db-more-actions-menu");
+    const triggerBtn = document.getElementById("dbMoreActionsButton");
+    if (menu) menu.hidden = !isOpen;
+    if (triggerBtn) {
+      triggerBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      triggerBtn.classList.toggle("is-open", isOpen);
+    }
+  }
+
+  /**
+   * フィルタ状態と UI 入力値を既定へリセットする
+   * @param {object} [opts]
+   * @param {boolean} [opts.closePanel=false] - true のとき折りたたみ領域も閉じる
+   */
+  function resetDatabaseFilterState(opts) {
+    const o = opts || {};
+    appState.dbFilterState = {
+      query: "",
+      yearFrom: "",
+      yearTo: "",
+      pubType: "",
+      pmcOnly: false,
+      untranslatedOnly: false,
+      retractionFilter: "",
+      sortBy: "no_asc",
+    };
+    dbRenderLimit = DB_RENDER_PAGE_SIZE;
+
+    const setVal = function (id, val) {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+    };
+    const setChecked = function (id, checked) {
+      const el = document.getElementById(id);
+      if (el) el.checked = checked;
+    };
+    setVal("db-search-query", "");
+    setVal("db-filter-year-from", "");
+    setVal("db-filter-year-to", "");
+    setVal("db-filter-pubtype", "");
+    setVal("db-filter-retraction", "");
+    setVal("db-sort-select", "no_asc");
+    setChecked("db-filter-pmc-only", false);
+    setChecked("db-filter-untranslated-only", false);
+
+    const clearBtn = document.getElementById("db-search-clear-btn");
+    if (clearBtn) clearBtn.style.display = "none";
+    const pmcToggle = document.getElementById("db-pmc-filter-toggle");
+    if (pmcToggle) pmcToggle.classList.remove("is-active");
+    const untransToggle = document.getElementById(
+      "db-untranslated-filter-toggle",
+    );
+    if (untransToggle) untransToggle.classList.remove("is-active");
+    const resetBtn = document.getElementById("db-filter-reset-btn");
+    if (resetBtn) resetBtn.style.display = "none";
+    if (o.closePanel) {
+      setDatabaseAdvancedFilterOpen(false);
+    }
+    syncDatabaseAdvancedFilterUI();
+  }
+
+  /**
+   * 既存シート名と重複しないコピー先シート名候補を生成する
+   * @param {string} baseName - コピー元シート名
+   * @param {string} suffix - 付与する接尾辞（例: "_Copy", "_JP"）
+   * @returns {string}
+   */
+  window.suggestUniqueSheetName = function (baseName, suffix) {
+    const base = String(baseName || "").trim();
+    if (!base) return "";
+    const existingLower = new Set(
+      (appState.databaseSheetNames || []).map((n) => String(n).toLowerCase()),
+    );
+    const stem = base.endsWith(suffix) ? base : base + suffix;
+    if (!existingLower.has(stem.toLowerCase())) return stem;
+    let counter = 2;
+    while (existingLower.has((stem + counter).toLowerCase())) {
+      counter++;
+    }
+    return stem + counter;
+  };
+
+  /**
+   * データベース論文一覧で現在絞り込み・ソート対象になっている添字（0始まり）の配列全体を返す
+   * 50 件段階描画の境界を越えて詳細モーダルで前後移動できるよう、全一致配列を返す。
+   * @returns {Array<number>}
+   */
+  window.getVisibleDatabaseIndices = function () {
+    const list = appState.currentDatabasePapers || [];
+    if (list.length === 0) return [];
+    if (Array.isArray(appState.dbFilteredIndices)) {
+      return appState.dbFilteredIndices;
+    }
+    return window.filterAndSortPapers(list, appState.dbFilterState);
+  };
+
+  /**
+   * DB 一覧の選択件数バッジと個別操作ボタンの活性状態を同期する
+   */
+  function updateDatabaseSelectionToolbar() {
+    const count = appState.selectedDbPaperIndices
+      ? appState.selectedDbPaperIndices.size
+      : 0;
+    const badge = document.getElementById("db-selected-count-badge");
+    const clearBtn = document.getElementById("db-clear-selection-btn");
+    const transferBtn = document.getElementById("openTransferPapersModalButton");
+    const deleteBtn = document.getElementById("openDeletePapersModalButton");
+    const selectVisibleBtn = document.getElementById("db-select-visible-btn");
+
+    const hiddenCount = window.countHiddenSelection(
+      appState.selectedDbPaperIndices,
+      appState.dbFilteredIndices,
+    );
+    const hiddenText = hiddenCount > 0 ? `うち非表示 ${hiddenCount}件` : "";
+    if (badge) {
+      badge.textContent =
+        `選択 ${count}件` + (hiddenText ? `（${hiddenText}）` : "");
+      badge.style.display = count > 0 ? "inline-flex" : "none";
+    }
+    if (clearBtn) clearBtn.disabled = count === 0;
+    if (transferBtn) transferBtn.disabled = count === 0;
+    if (deleteBtn) deleteBtn.disabled = count === 0;
+    if (selectVisibleBtn) {
+      selectVisibleBtn.disabled =
+        !Array.isArray(appState.dbFilteredIndices) ||
+        appState.dbFilteredIndices.length === 0;
+    }
+    const mobileCountEl = document.getElementById("mobile-db-count");
+    if (mobileCountEl) mobileCountEl.textContent = `${count}件を選択中`;
+    const mobileHiddenNoteEl = document.getElementById("mobile-db-hidden-note");
+    if (mobileHiddenNoteEl) mobileHiddenNoteEl.textContent = hiddenText;
+    if (dbActionBar) dbActionBar.setCount(count);
+  }
+
+  /**
+   * 選択中シートの有無に応じて、ツールバーのボタン活性とシートバナー表示を同期する
+   */
+  window.updateDatabaseActionState = function () {
+    const viewSelect = document.getElementById("view-database-sheet");
+    const loadDatabaseButton = document.getElementById("loadDatabaseButton");
+    const refreshRetractionButton = document.getElementById(
+      "refreshRetractionButton",
+    );
+    const openExportCitationModalButton = document.getElementById(
+      "openExportCitationModalButton",
+    );
+    const openExportTableModalButton = document.getElementById(
+      "openExportTableModalButton",
+    );
+    const openTranslateModalButton = document.getElementById(
+      "openTranslateModalButton",
+    );
+    const openCopySheetModalButton = document.getElementById(
+      "openCopySheetModalButton",
+    );
+    const openRenameSheetModalButton = document.getElementById(
+      "openRenameSheetModalButton",
+    );
+    const deleteSheetButton = document.getElementById("deleteSheetButton");
+    const dbMoreActionsButton = document.getElementById("dbMoreActionsButton");
+    const sheetBanner = document.getElementById("db-sheet-banner");
+    const activeSheetNameEl = document.getElementById("db-active-sheet-name");
+
+    const selectedSheet = viewSelect ? viewSelect.value.trim() : "";
+    const hasSheet = selectedSheet !== "";
+    const hasLoadedPapers =
+      hasSheet &&
+      appState.currentLoadedDatabaseSheet === selectedSheet &&
+      Array.isArray(appState.currentDatabasePapers) &&
+      appState.currentDatabasePapers.length > 0;
+
+    if (loadDatabaseButton) loadDatabaseButton.disabled = !hasSheet;
+    if (refreshRetractionButton) {
+      refreshRetractionButton.disabled = !hasLoadedPapers;
+    }
+    if (openExportCitationModalButton) {
+      openExportCitationModalButton.disabled = !hasLoadedPapers;
+    }
+    // CSV / Excel 出力は読み込み済みデータだけで完結するため、排他ジョブ実行中でも押せる
+    if (openExportTableModalButton) {
+      openExportTableModalButton.disabled = !hasLoadedPapers;
+    }
+    if (openTranslateModalButton) openTranslateModalButton.disabled = !hasSheet;
+    if (openCopySheetModalButton) openCopySheetModalButton.disabled = !hasSheet;
+    if (openRenameSheetModalButton) {
+      openRenameSheetModalButton.disabled = !hasSheet;
+    }
+    if (deleteSheetButton) deleteSheetButton.disabled = !hasSheet;
+    if (dbMoreActionsButton) dbMoreActionsButton.disabled = !hasSheet;
+    if (!hasSheet) setDbMoreMenuOpen(false);
+    if (sheetBanner) sheetBanner.style.display = hasSheet ? "flex" : "none";
+    if (activeSheetNameEl) activeSheetNameEl.textContent = selectedSheet;
+  };
+
+  /**
+   * シートバナー内の件数・撤回・未翻訳バッジを更新する
+   * @param {Array<object>} papers
+   */
+  function updateDatabaseBannerMetrics(papers) {
+    const papersCountBadge = document.getElementById("db-papers-count");
+    const pmcCountBadge = document.getElementById("db-papers-pmc-count");
+    const alertBadge = document.getElementById("db-papers-retraction-alert-badge");
+    const unverifiedBadge = document.getElementById("db-papers-unverified-badge");
+    const untranslatedBadge = document.getElementById(
+      "db-papers-untranslated-count",
+    );
+    const translatedBadge = document.getElementById(
+      "db-papers-translated-badge",
+    );
+
+    const stats = window.getDatabasePaperStats(papers);
+    if (papersCountBadge) papersCountBadge.textContent = `${stats.total}件`;
+    if (pmcCountBadge) pmcCountBadge.textContent = `PMCあり ${stats.pmcCount}件`;
+    if (alertBadge) {
+      const severeCount = stats.retractedCount + stats.concernCount;
+      if (severeCount > 0) {
+        alertBadge.textContent =
+          stats.retractedCount > 0 && stats.concernCount > 0
+            ? `撤回 ${stats.retractedCount} / 懸念 ${stats.concernCount}件`
+            : stats.retractedCount > 0
+              ? `⚠ 撤回済み ${stats.retractedCount}件`
+              : `⚠ 懸念表明 ${stats.concernCount}件`;
+        alertBadge.style.display = "inline-flex";
+      } else {
+        alertBadge.style.display = "none";
+      }
+    }
+    if (unverifiedBadge) {
+      if (stats.unverifiedCount > 0) {
+        unverifiedBadge.textContent = `撤回未確認 ${stats.unverifiedCount}件`;
+        unverifiedBadge.style.display = "inline-flex";
+      } else {
+        unverifiedBadge.style.display = "none";
+      }
+    }
+    if (untranslatedBadge) {
+      if (stats.untranslatedCount > 0) {
+        untranslatedBadge.textContent = `未翻訳 ${stats.untranslatedCount}件`;
+        untranslatedBadge.style.display = "inline-flex";
+      } else {
+        untranslatedBadge.style.display = "none";
+      }
+    }
+    if (translatedBadge) {
+      translatedBadge.style.display =
+        stats.total > 0 && stats.hasAnyAbstract && stats.untranslatedCount === 0
+          ? "inline-flex"
+          : "none";
+    }
+    // 「アブストラクト翻訳」は未翻訳があるときだけ主ボタン（青）にし、0 件なら通常の操作（淡い青）に戻して目立たせない（押せるまま）
+    const translateBtn = document.getElementById("openTranslateModalButton");
+    if (translateBtn) {
+      const hasUntranslated = stats.untranslatedCount > 0;
+      translateBtn.classList.toggle("btn-primary", hasUntranslated);
+      translateBtn.classList.toggle("btn-outline", !hasUntranslated);
+    }
+  }
+
+  /**
+   * 詳細モーダルでの 1 件対訳が DB シートへ保存されたときに、一覧側の論文データ・カード抜粋・バナー件数を同期する
+   * 一覧全体の再描画やシートの再読み込みは行わない（スクロール位置・選択状態・絞り込み状態を保つ）。
+   * @param {Array<object>} sourcePapers - 翻訳開始時の appState.currentDatabasePapers
+   * @param {string} databaseSheet - 翻訳開始時の対象 DB シート名
+   * @param {number} index - 一覧内の添字（0 始まり）
+   * @param {string} translatedText - 保存された日本語訳
+   */
+  window.applySingleDatabasePaperTranslation = function (
+    sourcePapers,
+    databaseSheet,
+    index,
+    translatedText,
+  ) {
+    if (
+      !databaseSheet ||
+      appState.currentLoadedDatabaseSheet !== databaseSheet ||
+      sourcePapers !== appState.currentDatabasePapers
+    ) {
+      return;
+    }
+    const paper = sourcePapers && sourcePapers[index];
+    if (!paper || typeof translatedText !== "string" || !translatedText.trim()) {
+      return;
+    }
+    paper.PM_AbstractJa = translatedText;
+    const listContainer = document.getElementById("db-papers-list");
+    if (listContainer) {
+      const btn = listContainer.querySelector(
+        `.expand-btn[data-index="${index}"]`,
+      );
+      const card = btn && typeof btn.closest === "function"
+        ? btn.closest(".paper-item")
+        : null;
+      if (card) window.updatePaperCardAbstract(card, paper);
+    }
+    updateDatabaseBannerMetrics(appState.currentDatabasePapers);
+  };
+
+  /**
+   * 論文一覧の空状態メッセージを表示し、フィルタツールバー・選択状態をリセットする
+   * @param {string} [message] - 表示メッセージ
+   * @param {string} [iconClass] - Font Awesome アイコンクラス
+   * @param {object} [opts]
+   * @param {boolean} [opts.showCreateAction=false] - 空状態に新規作成ボタンを出すか
+   */
+  window.renderEmptyDatabasePapers = function (message, iconClass, opts) {
+    const listContainer = document.getElementById("db-papers-list");
+    const filterPanel = document.getElementById("db-filter-panel");
+    const toolbar = document.getElementById("db-papers-toolbar");
+    const paginationBar = document.getElementById("db-pagination-bar");
+    const shownText = document.getElementById("db-papers-shown-text");
+
+    const hasSheets =
+      Array.isArray(appState.databaseSheetNames) &&
+      appState.databaseSheetNames.length > 0;
+    let defaultMessage =
+      "データベースシートがまだありません。新しいシートを作成して論文の保存を始めましょう。";
+    let defaultIcon = "fas fa-database";
+    if (hasSheets) {
+      defaultMessage =
+        "上のドロップダウンからデータベースシートを選択すると、保存済み論文の閲覧・検索・翻訳・引用出力を行えます。";
+      defaultIcon = "fas fa-folder-open";
+    } else if (isSheetListUnavailable) {
+      defaultMessage =
+        "データベースシートの一覧を取得できませんでした。サイドメニューからこのページを開き直すと、もう一度取得します。";
+      defaultIcon = "fas fa-exclamation-triangle";
+    }
+    const resolvedMessage = message || defaultMessage;
+    const resolvedIcon = iconClass || defaultIcon;
+    const showCreateAction =
+      opts && typeof opts.showCreateAction === "boolean"
+        ? opts.showCreateAction
+        : !hasSheets && !isSheetListUnavailable && !message;
+
+    resetDatabaseFilterState({ closePanel: true });
+    appState.dbFilteredIndices = [];
+    dbRenderedCount = 0;
+    appState.selectedDbPaperIndices = new Set();
+
+    if (filterPanel) filterPanel.style.display = "none";
+    if (toolbar) toolbar.style.display = "none";
+    if (paginationBar) paginationBar.style.display = "none";
+    if (shownText) shownText.textContent = "";
+
+    updateDatabaseSelectionToolbar();
+    window.updateDatabaseActionState();
+    updateDatabaseBannerMetrics([]);
+
+    if (!listContainer) return;
+    const actionHtml = showCreateAction
+      ? `<button type="button" class="btn btn-secondary btn-sm db-empty-create-btn"><i class="fas fa-plus-circle" aria-hidden="true"></i> 新規シートを作成</button>`
+      : "";
+    listContainer.innerHTML = `
+      <div class="empty-state empty-state-card">
+        <i class="${window.escapeHtml(resolvedIcon)}" aria-hidden="true"></i>
+        <p>${window.escapeHtml(resolvedMessage)}</p>
+        ${actionHtml}
+      </div>`;
+  };
+
+  /**
+   * 段階描画のページネーションバーを更新する
+   */
+  function updateDatabasePaginationUI() {
+    const paginationBar = document.getElementById("db-pagination-bar");
+    const paginationInfo = document.getElementById("db-pagination-info");
+    const loadMoreBtn = document.getElementById("db-load-more-btn");
+    const shownText = document.getElementById("db-papers-shown-text");
+    const total = (appState.currentDatabasePapers || []).length;
+    const matched = (appState.dbFilteredIndices || []).length;
+    const rendered = dbRenderedCount || 0;
+    const remaining = Math.max(0, matched - rendered);
+    const isFiltered = window.hasActiveDatabaseFilters();
+
+    if (shownText) {
+      if (isFiltered) {
+        shownText.textContent =
+          remaining > 0
+            ? `表示 ${rendered} / 一致 ${matched}件（全${total}件）`
+            : `一致 ${matched} / 全${total}件`;
+      } else {
+        shownText.textContent =
+          remaining > 0 ? `表示 ${rendered} / 全${total}件` : `全${total}件`;
+      }
+    }
+
+    if (!paginationBar) return;
+    if (remaining <= 0) {
+      paginationBar.style.display = "none";
+      return;
+    }
+    paginationBar.style.display = "flex";
+    if (paginationInfo) {
+      paginationInfo.textContent = `${rendered} / ${matched} 件を表示中（残り ${remaining} 件）`;
+    }
+    if (loadMoreBtn) {
+      const nextStep = Math.min(DB_RENDER_PAGE_SIZE, remaining);
+      loadMoreBtn.innerHTML = `<i class="fas fa-chevron-down" aria-hidden="true"></i> さらに${nextStep}件を表示`;
+    }
+  }
+
+  /**
+   * dbFilteredIndices の [fromPos, toPos) 範囲のカードだけを追加描画する（スクロール位置を保持）
+   * @param {number} fromPos
+   * @param {number} toPos
+   */
+  function appendDatabasePaperCards(fromPos, toPos) {
+    const listContainer = document.getElementById("db-papers-list");
+    if (!listContainer) return;
+    const list = appState.currentDatabasePapers || [];
+    const indices = appState.dbFilteredIndices || [];
+    const end = Math.min(toPos, indices.length);
+    if (fromPos >= end) return;
+
+    const fragment = document.createDocumentFragment();
+    for (let pos = fromPos; pos < end; pos++) {
+      const idx = indices[pos];
+      const paper = list[idx];
+      if (!paper) continue;
+      const paperElement = window.createPaperCardElement(paper, {
+        index: idx,
+        paperNumber: paper.No || idx + 1,
+        displayPos: pos - fromPos,
+        showSearchKeyword: true,
+        showCheckbox: true,
+        isChecked: appState.selectedDbPaperIndices.has(idx),
+      });
+      fragment.appendChild(paperElement);
+    }
+    listContainer.appendChild(fragment);
+    dbRenderedCount = end;
+    updateDatabasePaginationUI();
+  }
+
+  // --- データベース論文表示関数（絞り込み・ソート・50件段階描画対応） ---
+  function displayDatabasePapers(papers, opts) {
+    const o = opts || {};
+    const listContainer = document.getElementById("db-papers-list");
+    const filterPanel = document.getElementById("db-filter-panel");
+    const toolbar = document.getElementById("db-papers-toolbar");
+    const paginationBar = document.getElementById("db-pagination-bar");
+    const pmcToggle = document.getElementById("db-pmc-filter-toggle");
+    const untransToggle = document.getElementById(
+      "db-untranslated-filter-toggle",
+    );
+    const resetBtn = document.getElementById("db-filter-reset-btn");
+    const clearSearchBtn = document.getElementById("db-search-clear-btn");
+    if (!listContainer) return;
+
+    const list = papers || [];
+    window.updateDatabaseActionState();
+
+    if (list.length === 0) {
+      window.renderEmptyDatabasePapers(
+        "このシートにはまだ論文データがありません。PubMed検索ページから論文を保存すると、ここに表示されます。",
+        "fas fa-inbox",
+        { showCreateAction: false },
+      );
+      return;
+    }
+
+    if (!o.keepRenderLimit) {
+      dbRenderLimit = DB_RENDER_PAGE_SIZE;
+    }
+    appState.dbFilteredIndices = window.filterAndSortPapers(
+      list,
+      appState.dbFilterState,
+    );
+
+    updateDatabaseBannerMetrics(list);
+    if (filterPanel) filterPanel.style.display = "block";
+    if (toolbar) toolbar.style.display = "flex";
+    if (pmcToggle) {
+      pmcToggle.classList.toggle("is-active", !!appState.dbFilterState.pmcOnly);
+    }
+    if (untransToggle) {
+      untransToggle.classList.toggle(
+        "is-active",
+        !!appState.dbFilterState.untranslatedOnly,
+      );
+    }
+    if (resetBtn) {
+      resetBtn.style.display = window.hasActiveDatabaseFilters()
+        ? "inline-flex"
+        : "none";
+    }
+    if (clearSearchBtn) {
+      clearSearchBtn.style.display = String(appState.dbFilterState.query || "").trim()
+        ? "inline-flex"
+        : "none";
+    }
+    syncDatabaseAdvancedFilterUI();
+
+    updateDatabaseSelectionToolbar();
+
+    listContainer.innerHTML = "";
+    dbRenderedCount = 0;
+
+    if (appState.dbFilteredIndices.length === 0) {
+      if (paginationBar) paginationBar.style.display = "none";
+      updateDatabasePaginationUI();
+      listContainer.innerHTML = `
+        <div class="empty-state empty-state-card">
+          <i class="fas fa-filter" aria-hidden="true"></i>
+          <p>現在の絞り込み条件に一致する論文がありません。条件を緩めるか「条件クリア」を押すと全${list.length}件を表示できます。</p>
+        </div>`;
+      return;
+    }
+
+    appendDatabasePaperCards(0, dbRenderLimit);
+    if (!o.keepScroll) {
+      listContainer.scrollTop = 0;
+    }
+  }
+
+  // --- シート一覧を各選択リストに反映する（window. に公開） ---
+  window.populateSheetSelects = function (
+    sheetNames,
+    preferredViewSheet,
+    preferredSearchSheet,
+  ) {
+    isSheetListUnavailable = false;
+    appState.databaseSheetNames = sheetNames || [];
+
+    const selectsToUpdate = [
+      document.getElementById("database-sheet"),
+      document.getElementById("view-database-sheet"),
+    ];
+
+    selectsToUpdate.forEach((selectElement) => {
+      if (!selectElement) return;
+
+      const currentValue = selectElement.value;
+
+      while (selectElement.options.length > 1) {
+        selectElement.remove(1);
+      }
+
+      appState.databaseSheetNames.forEach((name) => {
+        const option = document.createElement("option");
+        option.value = name;
+        option.textContent = name;
+        selectElement.appendChild(option);
+      });
+
+      if (
+        selectElement.id === "view-database-sheet" &&
+        preferredViewSheet &&
+        appState.databaseSheetNames.includes(preferredViewSheet)
+      ) {
+        selectElement.value = preferredViewSheet;
+      } else if (
+        selectElement.id === "database-sheet" &&
+        preferredSearchSheet &&
+        appState.databaseSheetNames.includes(preferredSearchSheet)
+      ) {
+        selectElement.value = preferredSearchSheet;
+      } else if (
+        currentValue &&
+        appState.databaseSheetNames.includes(currentValue)
+      ) {
+        selectElement.value = currentValue;
+      } else {
+        selectElement.value = "";
+      }
+    });
+
+    const viewSelect = document.getElementById("view-database-sheet");
+    const selectedViewSheet = viewSelect ? viewSelect.value.trim() : "";
+
+    // 表示中だったシートが削除等で一覧から消えた場合は画面表示もリセットする
+    if (
+      appState.currentLoadedDatabaseSheet &&
+      !appState.databaseSheetNames.includes(appState.currentLoadedDatabaseSheet)
+    ) {
+      appState.currentDatabasePapers = [];
+      appState.currentLoadedDatabaseSheet = "";
+      window.renderEmptyDatabasePapers();
+    } else if (!selectedViewSheet && appState.currentDatabasePapers.length === 0) {
+      window.renderEmptyDatabasePapers();
+    } else {
+      window.updateDatabaseActionState();
+    }
+  };
+
+  /**
+   * シート一覧を取得できなかったときの表示（window. に公開。起動時データの取得失敗では html_js_main も呼ぶ）
+   * 取得済みの一覧・選択・表示中の論文はそのまま残す。空の一覧で上書きすると「シートがまだ無い」と誤って案内してしまう
+   */
+  window.handleSheetListUnavailable = function () {
+    if ((appState.databaseSheetNames || []).length > 0) return;
+    isSheetListUnavailable = true;
+    window.renderEmptyDatabasePapers();
+  };
+
+  // --- シート一覧をサーバーから取得して反映する（window. に公開） ---
+  // 画面ロックが無いため一覧の再取得が重なりうる。lockKey で後発を捨てると、作成・コピー直後の
+  // 「新シートを選択して開く」指定が失われるので、最新の応答だけを反映し、選択指定は最新の応答へ引き継ぐ
+  let sheetListSeq = 0;
+  let pendingSheetListOpts = null;
+
+  /**
+   * 応答待ちの一覧に残っている「DB ページで開くシート」の指定を取り消す
+   * （利用者が後から選んだシートを、作成・コピー直後の指定が上書きしないように）
+   * @returns {string|undefined} 残した「検索ページの保存先」の指定
+   */
+  function cancelPendingSheetOpen() {
+    const searchSheet = pendingSheetListOpts
+      ? pendingSheetListOpts.selectSearchSheet
+      : undefined;
+    pendingSheetListOpts = searchSheet ? { selectSearchSheet: searchSheet } : null;
+    return searchSheet;
+  }
+
+  window.refreshDatabaseSheets = function (options) {
+    if (options && (options.selectSheet || options.selectSearchSheet)) {
+      pendingSheetListOpts = options;
+    }
+    const mySeq = ++sheetListSeq;
+    window.callServer("getDatabaseSheetNames", undefined, {
+      operation: "シート一覧読み込み",
+      onSuccess: function (response) {
+        if (mySeq !== sheetListSeq) return;
+        // 選択の指定は pendingSheetListOpts だけから読む（options から読むと、取り消した指定が効いてしまう）
+        const opts = pendingSheetListOpts || {};
+        pendingSheetListOpts = null;
+        const names = response.data ? response.data.sheetNames : [];
+        window.populateSheetSelects(
+          names,
+          opts.selectSheet,
+          opts.selectSearchSheet,
+        );
+        if (
+          opts.autoLoad &&
+          opts.selectSheet &&
+          names.includes(opts.selectSheet) &&
+          typeof window.loadDatabaseSheetByName === "function"
+        ) {
+          window.loadDatabaseSheetByName(opts.selectSheet, {
+            silent: !!opts.silentLoad,
+          });
+        }
+        if (
+          opts.selectSearchSheet &&
+          names.includes(opts.selectSearchSheet) &&
+          Array.isArray(appState.currentSearchResults) &&
+          appState.currentSearchResults.length > 0 &&
+          typeof window.refreshSavedPmidsForSelectedSheet === "function"
+        ) {
+          window.refreshSavedPmidsForSelectedSheet();
+        }
+      },
+      onError: function () {
+        if (mySeq !== sheetListSeq) return;
+        pendingSheetListOpts = null;
+        window.handleSheetListUnavailable();
+      },
+    });
+  };
+
+  /**
+   * データベースシートの名前変更完了後に、一覧と表示中・選択中のシート名を新シート名へ引き継ぐ
+   * 中身のデータ自体は変わらないため、表示中のシートが対象でも論文一覧や絞り込み・選択状態を維持する。
+   * @param {string} oldSheetName - 変更前のシート名
+   * @param {string} newSheetName - 変更後のシート名
+   */
+  window.applyRenamedDatabaseSheet = function (oldSheetName, newSheetName) {
+    const oldName = String(oldSheetName || "").trim();
+    const newName = String(newSheetName || "").trim();
+    if (!oldName || !newName) return;
+
+    const viewSelect = document.getElementById("view-database-sheet");
+    const searchSelect = document.getElementById("database-sheet");
+    const wasViewingOld =
+      (viewSelect && viewSelect.value.trim() === oldName) ||
+      appState.currentLoadedDatabaseSheet === oldName;
+    const wasSearchSelectingOld =
+      searchSelect && searchSelect.value.trim() === oldName;
+
+    // 先に読み込み済みシート名を更新しておき、populateSheetSelects が
+    // 「表示中シートが消えた」と判定して論文一覧をクリアしないようにする
+    if (appState.currentLoadedDatabaseSheet === oldName) {
+      appState.currentLoadedDatabaseSheet = newName;
+    }
+
+    const updatedNames = Array.from(
+      new Set(
+        (appState.databaseSheetNames || [])
+          .map(function (name) {
+            return name === oldName ? newName : name;
+          })
+          .concat([newName]),
+      ),
+    ).sort();
+
+    window.populateSheetSelects(
+      updatedNames,
+      wasViewingOld ? newName : undefined,
+      wasSearchSelectingOld ? newName : undefined,
+    );
+
+    window.refreshDatabaseSheets({
+      selectSheet: wasViewingOld ? newName : undefined,
+      selectSearchSheet: wasSearchSelectingOld ? newName : undefined,
+    });
+  };
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    const viewDatabaseSheetInput = document.getElementById(
+      "view-database-sheet",
+    );
+    const loadDatabaseButton = document.getElementById("loadDatabaseButton");
+    const dbPapersList = document.getElementById("db-papers-list");
+
+    // 絞り込み・ソート・段階描画・選択操作
+    const dbSearchQueryInput = document.getElementById("db-search-query");
+    const dbSearchClearBtn = document.getElementById("db-search-clear-btn");
+    const dbSortSelect = document.getElementById("db-sort-select");
+    const dbFilterYearFromInput = document.getElementById("db-filter-year-from");
+    const dbFilterYearToInput = document.getElementById("db-filter-year-to");
+    const dbFilterPubTypeSelect = document.getElementById("db-filter-pubtype");
+    const dbFilterRetractionSelect = document.getElementById(
+      "db-filter-retraction",
+    );
+    const dbFilterPmcOnlyCheckbox =
+      document.getElementById("db-filter-pmc-only");
+    const dbFilterUntranslatedCheckbox = document.getElementById(
+      "db-filter-untranslated-only",
+    );
+    const dbFilterResetBtn = document.getElementById("db-filter-reset-btn");
+    const dbFilterToggleBtn = document.getElementById("db-filter-toggle-btn");
+    const dbFilterAdvancedPanel = document.getElementById("db-filter-advanced");
+    const dbMoreActionsWrap = document.getElementById("db-more-actions-wrap");
+    const dbMoreActionsButton = document.getElementById("dbMoreActionsButton");
+    const dbMoreActionsMenu = document.getElementById("db-more-actions-menu");
+    const dbSelectVisibleBtn = document.getElementById("db-select-visible-btn");
+    const dbClearSelectionBtn = document.getElementById("db-clear-selection-btn");
+    const dbLoadMoreBtn = document.getElementById("db-load-more-btn");
+    const dbShowAllBtn = document.getElementById("db-show-all-btn");
+
+    // --- 選択中の表示用シート名（未選択なら入力エラーを出して "" を返す） ---
+    function getSelectedSheet(actionText) {
+      const name = viewDatabaseSheetInput
+        ? viewDatabaseSheetInput.value.trim()
+        : "";
+      if (!name) {
+        window.showToast(
+          "error",
+          "入力エラー",
+          actionText + "データベースシートを選択してください。",
+        );
+      }
+      return name;
+    }
+    window.getSelectedSheet = getSelectedSheet; // html_js_database_actions からも呼ぶ
+
+    // --- 論文一覧表示のクリア ---
+    function clearDatabasePapers() {
+      appState.currentDatabasePapers = [];
+      appState.currentLoadedDatabaseSheet = "";
+      window.renderEmptyDatabasePapers();
+    }
+    window.clearDatabasePapers = clearDatabasePapers; // html_js_database_actions からも呼ぶ
+
+    // DB シート読み込みのリクエスト連番。シートを素早く切り替えたとき、古い応答が新しい表示を上書きしないようにする
+    let dbLoadSeq = 0;
+
+    // --- 指定シートの論文データを読み込んで表示する ---
+    // 参照系（排他ジョブ実行中でも実行可能）。スピナーは使わず、一覧エリア内に読み込み中表示を出す。
+    // silent: true（書き込み完了後の再読み込み）は、そのシートを表示中のときだけ実行する。
+    // 進行と失敗は画面に出さないが、showStatus: true なら右下に出す（利用者が押して読み直すとき。前の一覧はどちらでも残す）
+    window.loadDatabaseSheetByName = function (databaseSheet, opts) {
+      const o = opts || {};
+      const silent = !!o.silent;
+      const hidesStatus = silent && !o.showStatus;
+      if (!databaseSheet) return;
+      const viewedSheet = viewDatabaseSheetInput
+        ? viewDatabaseSheetInput.value.trim()
+        : "";
+      // 別シートを表示中の再読み込みは不要。連番も進めない（ユーザーの読み込み中リクエストを無効化しないため）
+      if (silent && viewedSheet !== databaseSheet) return;
+      const mySeq = ++dbLoadSeq;
+      const isLatest = function () {
+        return (
+          mySeq === dbLoadSeq &&
+          (!viewDatabaseSheetInput ||
+            viewDatabaseSheetInput.value.trim() === databaseSheet)
+        );
+      };
+
+      const clearList = function (errorMessage) {
+        if (!isLatest()) return;
+        appState.currentDatabasePapers = [];
+        appState.currentLoadedDatabaseSheet = "";
+        const msg =
+          typeof errorMessage === "string" && errorMessage.trim()
+            ? errorMessage
+            : "データベースの読み込みに失敗しました。";
+        window.renderEmptyDatabasePapers(msg, "fas fa-exclamation-triangle", {
+          showCreateAction: false,
+        });
+      };
+
+      // keepSelection 指定時は再読み込み前の選択論文をキーで退避して復元する
+      const buildPaperIdentityKey = function (paper, idx) {
+        const pmid = window.getPaperPmid(paper);
+        if (pmid) return "pmid:" + pmid;
+        const noStr =
+          paper && paper.No !== undefined && paper.No !== null
+            ? String(paper.No).trim()
+            : String(idx + 1);
+        const titleStr = paper && paper.Title ? String(paper.Title).trim() : "";
+        return "row:" + noStr + "::" + titleStr;
+      };
+      const preservedSelectionKeys =
+        o.keepSelection &&
+        appState.currentLoadedDatabaseSheet === databaseSheet &&
+        appState.selectedDbPaperIndices &&
+        appState.selectedDbPaperIndices.size > 0
+          ? new Set(
+              Array.from(appState.selectedDbPaperIndices)
+                .map(function (idx) {
+                  const p = appState.currentDatabasePapers[idx];
+                  return p ? buildPaperIdentityKey(p, idx) : "";
+                })
+                .filter(Boolean),
+            )
+          : null;
+
+      const operation = silent ? "データベース再読み込み" : "データベース読み込み";
+      const chunkSize = window.getAppLimits().dbLoadChunkSize;
+
+      // チャンクを読み終えるまで、途中の論文は appState に入れずローカルに貯める
+      // （読み込み中に削除・翻訳などのボタンが途中の一覧を対象にしないように）
+      let collectedPapers = [];
+      let expectedTotalCount = null;
+      let hasRestarted = false;
+
+      // 途中で止めるとき: silent なら途中結果を捨てて前の一覧と選択をそのまま残す。
+      // 画面からの読み込みならエラーを出して一覧をクリアする
+      const abortLoad = function (message) {
+        if (!isLatest()) return;
+        if (hidesStatus) {
+          console.error(operation + "エラー:", message);
+          return;
+        }
+        window.updateStatus(operation + "エラー: " + message, "error");
+        window.showToast("error", operation + "エラー", message);
+        if (!silent) clearList(message);
+      };
+
+      // すべてのチャンクを読み終えたら、一度だけ共有状態へ反映して描画する
+      const finishLoad = function (papers, note) {
+        if (!silent) {
+          window.updateStatus(
+            "データベースが読み込まれました。" + note,
+            note ? "info" : "success",
+          );
+          window.showToast(
+            note ? "info" : "success",
+            "読み込み完了",
+            `${papers.length}件の論文データが読み込まれました。` +
+              (note ? ` (${note})` : ""),
+            5000,
+            { place: "database", sheet: databaseSheet },
+          );
+        }
+        appState.currentDatabasePapers = papers;
+        appState.currentLoadedDatabaseSheet = databaseSheet;
+        const nextSelection = new Set();
+        if (preservedSelectionKeys && preservedSelectionKeys.size > 0) {
+          papers.forEach(function (p, idx) {
+            if (preservedSelectionKeys.has(buildPaperIdentityKey(p, idx))) {
+              nextSelection.add(idx);
+            }
+          });
+        }
+        appState.selectedDbPaperIndices = nextSelection;
+        if (!o.keepFilters) {
+          resetDatabaseFilterState({ closePanel: true });
+        }
+        displayDatabasePapers(papers);
+      };
+
+      // offset から 1 チャンクを読み、続きがあれば次のチャンクを呼ぶ
+      const requestChunk = function (offset, loadedCount, totalCount) {
+        const callOpts = {
+          operation: operation,
+          quiet: hidesStatus,
+          onSuccess: function (response) {
+            // 非同期応答の時点で別シートに切り替わっていた・より新しい読み込みがあるなら上書きしない
+            if (!isLatest()) return;
+            const data = response.data || {};
+            const papers = Array.isArray(data.papers) ? data.papers : [];
+            const chunkTotal = Number(data.totalCount) || 0;
+
+            // 読み込みの途中でシートの件数が変わったら（保存・削除・移動など）、最初から 1 回だけ読み直す
+            if (expectedTotalCount === null) {
+              expectedTotalCount = chunkTotal;
+            } else if (chunkTotal !== expectedTotalCount) {
+              if (!hasRestarted) {
+                hasRestarted = true;
+                collectedPapers = [];
+                expectedTotalCount = null;
+                if (!silent) {
+                  window.renderEmptyDatabasePapers(
+                    chunkTotal > 0
+                      ? `「${databaseSheet}」を読み込み中... (0 / ${chunkTotal} 件)`
+                      : `「${databaseSheet}」を読み込み中...`,
+                    "fas fa-spinner fa-spin",
+                    { showCreateAction: false },
+                  );
+                }
+                requestChunk(0, 0, chunkTotal);
+                return;
+              }
+              abortLoad(
+                "読み込み中にシートが変更されました。もう一度読み込んでください。",
+              );
+              return;
+            }
+
+            collectedPapers = collectedPapers.concat(papers);
+            if (!data.hasMore) {
+              finishLoad(collectedPapers, response.message || "");
+              return;
+            }
+
+            // 続きがあるのに進まない応答は、無限ループを防ぐため異常とみなして止める
+            const nextOffset = Number(data.nextOffset);
+            if (papers.length === 0 || !(nextOffset > offset)) {
+              abortLoad(
+                "サーバーから予期せぬ応答がありました。もう一度読み込んでください。",
+              );
+              return;
+            }
+            if (!silent) {
+              window.renderEmptyDatabasePapers(
+                `「${databaseSheet}」を読み込み中... (${collectedPapers.length} / ${chunkTotal} 件)`,
+                "fas fa-spinner fa-spin",
+                { showCreateAction: false },
+              );
+            }
+            requestChunk(nextOffset, collectedPapers.length, chunkTotal);
+          },
+          // 1,001 件以上のシートや通信失敗のエラー表示は callServer が済ませている
+          onError: silent ? undefined : clearList,
+        };
+        if (!hidesStatus) {
+          callOpts.status =
+            totalCount > 0
+              ? `データベース「${databaseSheet}」を読み込み中... (${loadedCount} / ${totalCount} 件)`
+              : `データベース「${databaseSheet}」を読み込み中...`;
+        }
+        window.callServer(
+          "loadDatabaseSheet",
+          { databaseSheet: databaseSheet, offset: offset, limit: chunkSize },
+          callOpts,
+        );
+      };
+
+      if (!silent) {
+        // 読み込み中は前のシートのデータで操作しないよう一覧を空にし、一覧エリア内に読み込み中表示を出す
+        appState.currentDatabasePapers = [];
+        appState.currentLoadedDatabaseSheet = "";
+        window.renderEmptyDatabasePapers(
+          `「${databaseSheet}」を読み込み中...`,
+          "fas fa-spinner fa-spin",
+          { showCreateAction: false },
+        );
+      }
+      requestChunk(0, 0, 0);
+    };
+
+    /**
+     * 指定シートを選択して一覧を表示する（完了通知から DB ページへ移動したときに html_js_main から呼ぶ）
+     * @param {string} databaseSheet
+     * @param {object} [opts]
+     * @param {boolean} [opts.reload] - 表示中のシートでも読み直すか。絞り込みと選択は保つ
+     * @param {boolean} [opts.refreshList] - シート一覧も取り直すか（別ページから移動してきたとき）
+     */
+    window.openDatabaseSheetView = function (databaseSheet, opts) {
+      if (!databaseSheet || !viewDatabaseSheetInput) return;
+      const o = opts || {};
+      const pendingSearchSheet = cancelPendingSheetOpen();
+      if (!(appState.databaseSheetNames || []).includes(databaseSheet)) {
+        // 手元の一覧に無いシート（別のタブで作ったものなど）は、一覧を取り直してから開く
+        window.refreshDatabaseSheets({
+          selectSheet: databaseSheet,
+          selectSearchSheet: pendingSearchSheet,
+          autoLoad: true,
+        });
+        return;
+      }
+      const isShown =
+        viewDatabaseSheetInput.value.trim() === databaseSheet &&
+        appState.currentLoadedDatabaseSheet === databaseSheet;
+      if (!isShown) {
+        viewDatabaseSheetInput.value = databaseSheet;
+        window.updateDatabaseActionState();
+        window.loadDatabaseSheetByName(databaseSheet, { silent: false });
+      } else if (o.reload) {
+        window.loadDatabaseSheetByName(databaseSheet, {
+          silent: true,
+          showStatus: true,
+          keepFilters: true,
+          keepSelection: true,
+        });
+      }
+      if (o.refreshList) window.refreshDatabaseSheets();
+    };
+
+    // --- フィルタ・ソート変更の共通適用 ---
+    function applyDatabaseFilterControls() {
+      appState.dbFilterState = {
+        query: dbSearchQueryInput ? dbSearchQueryInput.value : "",
+        yearFrom: dbFilterYearFromInput ? dbFilterYearFromInput.value : "",
+        yearTo: dbFilterYearToInput ? dbFilterYearToInput.value : "",
+        pubType: dbFilterPubTypeSelect ? dbFilterPubTypeSelect.value : "",
+        pmcOnly: !!(dbFilterPmcOnlyCheckbox && dbFilterPmcOnlyCheckbox.checked),
+        untranslatedOnly: !!(
+          dbFilterUntranslatedCheckbox && dbFilterUntranslatedCheckbox.checked
+        ),
+        retractionFilter: dbFilterRetractionSelect
+          ? dbFilterRetractionSelect.value
+          : "",
+        sortBy: dbSortSelect ? dbSortSelect.value : "no_asc",
+      };
+      displayDatabasePapers(appState.currentDatabasePapers);
+    }
+
+    let dbSearchDebounceTimer = null;
+    if (dbSearchQueryInput) {
+      dbSearchQueryInput.addEventListener("input", function () {
+        if (dbSearchClearBtn) {
+          dbSearchClearBtn.style.display = this.value.trim()
+            ? "inline-flex"
+            : "none";
+        }
+        clearTimeout(dbSearchDebounceTimer);
+        dbSearchDebounceTimer = setTimeout(applyDatabaseFilterControls, 150);
+      });
+    }
+    if (dbSearchClearBtn && dbSearchQueryInput) {
+      dbSearchClearBtn.addEventListener("click", function () {
+        dbSearchQueryInput.value = "";
+        dbSearchClearBtn.style.display = "none";
+        applyDatabaseFilterControls();
+        dbSearchQueryInput.focus();
+      });
+    }
+    [
+      dbSortSelect,
+      dbFilterPubTypeSelect,
+      dbFilterRetractionSelect,
+      dbFilterPmcOnlyCheckbox,
+      dbFilterUntranslatedCheckbox,
+    ].forEach(function (el) {
+      if (!el) return;
+      el.addEventListener("change", applyDatabaseFilterControls);
+    });
+    /**
+     * 発行年の入力欄を半角数字 4 桁までに整える（IME の全角数字も受け付ける）
+     * @param {HTMLInputElement} el
+     */
+    function normalizeYearInputValue(el) {
+      const normalized = String(el.value || "")
+        .replace(/[０-９]/g, function (ch) {
+          return String.fromCharCode(ch.charCodeAt(0) - 0xfee0);
+        })
+        .replace(/[^0-9]/g, "")
+        .slice(0, 4);
+      if (normalized !== el.value) el.value = normalized;
+    }
+    [dbFilterYearFromInput, dbFilterYearToInput].forEach(function (el) {
+      if (!el) return;
+      const scheduleApply = function () {
+        clearTimeout(dbSearchDebounceTimer);
+        dbSearchDebounceTimer = setTimeout(applyDatabaseFilterControls, 200);
+      };
+      el.addEventListener("input", function (event) {
+        // 変換中に値を書き換えると IME の入力が壊れるため、確定後（compositionend）に整える
+        if (event.isComposing) return;
+        normalizeYearInputValue(el);
+        scheduleApply();
+      });
+      el.addEventListener("compositionend", function () {
+        normalizeYearInputValue(el);
+        scheduleApply();
+      });
+    });
+    if (dbFilterToggleBtn && dbFilterAdvancedPanel) {
+      dbFilterToggleBtn.addEventListener("click", function () {
+        setDatabaseAdvancedFilterOpen(dbFilterAdvancedPanel.hidden);
+      });
+    }
+    if (dbMoreActionsButton && dbMoreActionsMenu) {
+      dbMoreActionsButton.addEventListener("click", function (event) {
+        event.stopPropagation();
+        if (dbMoreActionsButton.disabled) return;
+        setDbMoreMenuOpen(dbMoreActionsMenu.hidden);
+      });
+      dbMoreActionsMenu.addEventListener("click", function (event) {
+        const item = event.target.closest(".db-more-item");
+        if (!item || item.disabled || !dbMoreActionsMenu.contains(item)) return;
+        setDbMoreMenuOpen(false);
+      });
+      document.addEventListener("click", function (event) {
+        if (
+          dbMoreActionsMenu.hidden ||
+          (dbMoreActionsWrap && dbMoreActionsWrap.contains(event.target))
+        ) {
+          return;
+        }
+        setDbMoreMenuOpen(false);
+      });
+      document.addEventListener("keydown", function (event) {
+        if (event.key !== "Escape" || dbMoreActionsMenu.hidden) return;
+        if (document.querySelector(".modal.show")) return;
+        setDbMoreMenuOpen(false);
+        dbMoreActionsButton.focus();
+      });
+    }
+    if (dbFilterResetBtn) {
+      dbFilterResetBtn.addEventListener("click", function () {
+        resetDatabaseFilterState();
+        displayDatabasePapers(appState.currentDatabasePapers);
+      });
+    }
+
+    // --- 段階描画（さらに50件 / すべて表示） ---
+    if (dbLoadMoreBtn) {
+      dbLoadMoreBtn.addEventListener("click", function () {
+        const prev = dbRenderedCount || 0;
+        dbRenderLimit = prev + DB_RENDER_PAGE_SIZE;
+        appendDatabasePaperCards(prev, dbRenderLimit);
+      });
+    }
+    if (dbShowAllBtn) {
+      dbShowAllBtn.addEventListener("click", function () {
+        const prev = dbRenderedCount || 0;
+        const totalMatched = (appState.dbFilteredIndices || []).length;
+        dbRenderLimit = totalMatched;
+        appendDatabasePaperCards(prev, totalMatched);
+      });
+    }
+
+    // --- 一括選択 / 選択解除 ---
+    function syncRenderedCheckboxes() {
+      if (!dbPapersList) return;
+      dbPapersList
+        .querySelectorAll(".paper-select-checkbox")
+        .forEach(function (cb) {
+          const idx = parseInt(cb.getAttribute("data-index"), 10);
+          const checked = !isNaN(idx) && appState.selectedDbPaperIndices.has(idx);
+          cb.checked = checked;
+          const card = cb.closest(".paper-item");
+          if (card) card.classList.toggle("is-checked", checked);
+        });
+    }
+
+    // --- 画面下の操作バー（スマホ幅）。処理は元のボタンに任せる ---
+    // コピー・削除のボタンは選ぶまで隠れていて高さが 0 なので、常に出ている「一致全件を選択」を基準にする
+    dbActionBar = window.createMobileActionBar(
+      document.getElementById("mobile-db-bar"),
+      dbSelectVisibleBtn,
+    );
+    [
+      ["mobileTransferButton", "openTransferPapersModalButton"],
+      ["mobileDeleteButton", "openDeletePapersModalButton"],
+    ].forEach(function (pair) {
+      const barBtn = document.getElementById(pair[0]);
+      const originalBtn = document.getElementById(pair[1]);
+      if (!barBtn || !originalBtn) return;
+      barBtn.addEventListener("click", function () {
+        originalBtn.click();
+      });
+    });
+
+    if (dbSelectVisibleBtn) {
+      dbSelectVisibleBtn.addEventListener("click", function () {
+        (appState.dbFilteredIndices || []).forEach(function (idx) {
+          appState.selectedDbPaperIndices.add(idx);
+        });
+        syncRenderedCheckboxes();
+        updateDatabaseSelectionToolbar();
+      });
+    }
+    /** 選択をすべて外し、一覧のチェックと選択件数・操作ボタンの表示もそろえる */
+    function clearDatabaseSelection() {
+      appState.selectedDbPaperIndices.clear();
+      syncRenderedCheckboxes();
+      updateDatabaseSelectionToolbar();
+    }
+    window.clearDatabaseSelection = clearDatabaseSelection; // html_js_database_actions からも呼ぶ
+    if (dbClearSelectionBtn) {
+      dbClearSelectionBtn.addEventListener("click", clearDatabaseSelection);
+    }
+
+    // --- 選択中論文のサーバー送信用ターゲット配列を組み立てる ---
+    function buildSelectedPaperTargets() {
+      const list = appState.currentDatabasePapers || [];
+      const indices = Array.from(appState.selectedDbPaperIndices).sort(
+        function (a, b) {
+          return a - b;
+        },
+      );
+      return indices
+        .map(function (idx) {
+          const p = list[idx];
+          if (!p) return null;
+          return {
+            pmid: window.getPaperPmid(p),
+            no: p.No !== undefined && p.No !== null ? p.No : idx + 1,
+            title: p.Title || "",
+          };
+        })
+        .filter(Boolean);
+    }
+    window.buildSelectedPaperTargets = buildSelectedPaperTargets; // html_js_database_actions からも呼ぶ
+
+    // --- 論文一覧のチェックボックス選択（イベント委譲） ---
+    if (dbPapersList) {
+      dbPapersList.addEventListener("change", function (event) {
+        const cb = event.target.closest(".paper-select-checkbox");
+        if (!cb || !dbPapersList.contains(cb)) return;
+        const idx = parseInt(cb.getAttribute("data-index"), 10);
+        if (isNaN(idx)) return;
+        if (cb.checked) {
+          appState.selectedDbPaperIndices.add(idx);
+        } else {
+          appState.selectedDbPaperIndices.delete(idx);
+        }
+        const card = cb.closest(".paper-item");
+        if (card) card.classList.toggle("is-checked", cb.checked);
+        updateDatabaseSelectionToolbar();
+      });
+    }
+
+    // --- 論文一覧のイベント委譲（「詳細を見る」・空状態の「新規シートを作成」） ---
+    if (dbPapersList) {
+      dbPapersList.addEventListener("click", function (event) {
+        const createBtn = event.target.closest(".db-empty-create-btn");
+        if (createBtn && dbPapersList.contains(createBtn)) {
+          window.openCreateSheetModal();
+          return;
+        }
+        const btn = event.target.closest(".expand-btn");
+        if (!btn || !dbPapersList.contains(btn)) return;
+        const paperIndex = parseInt(btn.getAttribute("data-index"), 10);
+        if (!isNaN(paperIndex) && appState.currentDatabasePapers[paperIndex]) {
+          window.showPaperDetails(
+            appState.currentDatabasePapers[paperIndex],
+            paperIndex,
+            "database",
+          );
+        } else {
+          console.error("Failed to get paper data for index:", paperIndex);
+          window.showToast(
+            "error",
+            "表示エラー",
+            "論文データの取得に失敗しました。",
+          );
+        }
+      });
+    }
+
+    // --- データベース管理ページ: シート選択変更ハンドラ ---
+    if (viewDatabaseSheetInput) {
+      viewDatabaseSheetInput.addEventListener("change", function () {
+        window.updateDatabaseActionState();
+        const selected = this.value.trim();
+        if (selected !== "") {
+          window.loadDatabaseSheetByName(selected, { silent: false });
+        } else {
+          clearDatabasePapers();
+        }
+      });
+    }
+
+    // --- 再読み込み（更新）ボタン処理 ---
+    if (loadDatabaseButton) {
+      loadDatabaseButton.addEventListener("click", function () {
+        const databaseSheet = getSelectedSheet("表示する");
+        if (!databaseSheet) return;
+        window.loadDatabaseSheetByName(databaseSheet, { silent: false });
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

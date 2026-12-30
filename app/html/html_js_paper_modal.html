@@ -1,0 +1,1003 @@
+<script>
+  // ============================================================
+  // html_js_paper_modal.html
+  // 責務: 論文詳細モーダル（検索結果と DB 一覧の共通 UI）。表示・前後移動・1 件対訳・
+  //       アブストラクト/訳文/引用（Vancouver）のコピー・保存選択トグルボタンの表示同期
+  //
+  // - 表示中の論文（appState.currentPaperIndex / currentPaperSource）を書き換えるのはこのファイルだけ
+  // - 保存選択の切り替え本体（toggleCurrentPaperSelection）は html_js_search_results、eLink 探索の起動は
+  //   html_js_search_pipeline にある（このファイルは eLink 欄の表示/非表示だけを決める）
+  // - 閉じる操作とキーボード操作（← / → / S / T）は html_js_main のモーダル共通処理にある
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // 詳細モーダル 1 件対訳のメモリキャッシュ（PMID または抄録文字列 -> 日本語訳。ページ再読み込みで消える）
+  let singleTranslationCache = Object.create(null);
+
+  /**
+   * 詳細モーダルヘッダーの保存選択トグルボタンを現在の状態へ同期する
+   */
+  function syncModalSelectionButton() {
+    const toggleEl = document.getElementById("modal-toggle-select");
+    const checkbox = document.getElementById("modal-toggle-select-checkbox");
+    const labelEl = document.getElementById("modal-toggle-select-label");
+    const keyHint = document.getElementById("modal-key-hint");
+    const isSearch = appState.currentPaperSource === "search";
+    if (keyHint) {
+      keyHint.textContent = isSearch
+        ? "← / → で移動・S で保存選択・T で対訳"
+        : "← / → で移動・T で対訳";
+    }
+    if (!toggleEl) return;
+    if (!isSearch || appState.currentPaperIndex < 0) {
+      toggleEl.style.display = "none";
+      return;
+    }
+    const paperNo = appState.currentPaperIndex + 1;
+    const isSelected = appState.selectedPaperNos.has(paperNo);
+    toggleEl.style.display = "flex";
+    toggleEl.classList.toggle("is-selected", isSelected);
+    if (checkbox) checkbox.checked = isSelected;
+    if (labelEl) {
+      labelEl.textContent = isSelected
+        ? "保存対象に選択中"
+        : "保存対象に含める";
+    }
+  }
+  window.syncModalSelectionButton = syncModalSelectionButton; // html_js_search_results からも呼ぶ
+
+  /** 表示元に応じた現在表示中の論文添字（0始まり）一覧を返す */
+  function getVisibleIndicesForSource(source) {
+    if (source === "search") return window.getVisibleSearchIndices();
+    if (
+      source === "database" &&
+      typeof window.getVisibleDatabaseIndices === "function"
+    ) {
+      return window.getVisibleDatabaseIndices();
+    }
+    const list = window.getPaperList(source);
+    return list.map((_, i) => i);
+  }
+
+  /** 「前の論文」「次の論文」の活性状態と「2 / 3」の表示を、表示中の論文の位置に合わせる */
+  function syncNeighborControls() {
+    const index = appState.currentPaperIndex;
+    const list = window.getPaperList(appState.currentPaperSource);
+    const prevPaperButton = document.getElementById("prevPaperButton");
+    const nextPaperButton = document.getElementById("nextPaperButton");
+    const paperCounter = document.getElementById("modal-paper-counter");
+    const visibleIndices = getVisibleIndicesForSource(appState.currentPaperSource);
+    const pos = visibleIndices.indexOf(index);
+    if (pos !== -1) {
+      if (prevPaperButton) prevPaperButton.disabled = pos <= 0;
+      if (nextPaperButton)
+        nextPaperButton.disabled = pos >= visibleIndices.length - 1;
+      if (paperCounter) {
+        paperCounter.textContent = `${pos + 1} / ${visibleIndices.length}`;
+      }
+    } else {
+      if (prevPaperButton) prevPaperButton.disabled = index <= 0;
+      if (nextPaperButton) nextPaperButton.disabled = index >= list.length - 1;
+      if (paperCounter) {
+        paperCounter.textContent =
+          list.length > 0 ? `${index + 1} / ${list.length}` : "";
+      }
+    }
+  }
+
+  /**
+   * 前後の論文のボタンが無効になるなどしてフォーカスがモーダル外（document.body 等）へ落ちていたら、
+   * 本文へ戻してキー操作を途切れさせない
+   */
+  function restoreModalBodyFocusIfLost() {
+    const modal = document.getElementById("paperModal");
+    const modalBody = document.getElementById("paperModalBody");
+    if (!modal || !modalBody || modal.contains(document.activeElement)) return;
+    try {
+      modalBody.focus({ preventScroll: true });
+    } catch (e) {
+      modalBody.focus();
+    }
+  }
+
+  /**
+   * 抄録テキストを構造化セクション見出し付きで DOM 要素へ描画する（innerHTML は使わず textContent のみ）
+   * ラベルが 1 つも無い場合は従来どおり単一段落として描画する。
+   * @param {HTMLElement} container - 描画先のコンテナ要素
+   * @param {string} rawAbstract - 正規化済みのアブストラクト文字列
+   * @param {string} [emptyText="アブストラクトなし"] - 空時の表示文言
+   */
+  function renderFormattedAbstract(container, rawAbstract, emptyText) {
+    if (!container) return;
+    const sections = window.parseStructuredAbstract(rawAbstract);
+    if (sections.length === 0) {
+      container.textContent = emptyText || "アブストラクトなし";
+      container.classList.add("is-empty");
+      container.classList.remove("is-structured");
+      return;
+    }
+
+    const hasLabels = sections.some(function (sec) {
+      return Boolean(sec.label);
+    });
+    if (!hasLabels) {
+      container.textContent = sections[0].body;
+      container.classList.remove("is-empty", "is-structured");
+      return;
+    }
+
+    container.textContent = "";
+    container.classList.remove("is-empty");
+    container.classList.add("is-structured");
+
+    const fragment = document.createDocumentFragment();
+    sections.forEach(function (sec) {
+      const sectionEl = document.createElement("div");
+      sectionEl.className = "modal-abstract-section";
+      if (sec.label) {
+        const labelEl = document.createElement("div");
+        labelEl.className = "modal-abstract-label";
+        labelEl.textContent = sec.label;
+        sectionEl.appendChild(labelEl);
+      }
+      const bodyEl = document.createElement("p");
+      bodyEl.className = "modal-abstract-body";
+      bodyEl.textContent = sec.body;
+      sectionEl.appendChild(bodyEl);
+      fragment.appendChild(sectionEl);
+    });
+    container.appendChild(fragment);
+  }
+
+  // 詳細モーダル 1 件対訳の表示状態と通信中キー管理
+  // 対象の論文は「モーダルに表示中の論文オブジェクト」を保持して使う。
+  // getPaperList(source)[currentPaperIndex] を読み直すと、モーダル表示中に一覧が裏で再読み込み・並べ替えされた場合に
+  // 画面に出ている論文とは別の論文の抄録を翻訳・判定してしまうため。
+  // コピー・引用・eLink 探索・前後移動も、同じ理由でこの論文（getDisplayedPaper）を使う。
+  let currentTranslationPaper = null;
+
+  /**
+   * 詳細モーダルに表示中の論文を返す（一覧の添字から引き直さない）
+   * @returns {object|null}
+   */
+  window.getDisplayedPaper = function () {
+    return currentTranslationPaper;
+  };
+  let currentTranslationContext = null;
+  let currentTranslationPaperKey = "";
+  let isTranslationPanelOpen = false;
+  const inFlightTranslationKeys = new Set();
+
+  /** 1 件対訳の一時キャッシュ／実行中キーを表示元・対象シート・SearchID でスコープ化する */
+  function buildScopedTranslationKey(ctx, paperKey) {
+    if (!paperKey) return "";
+    if (!ctx) return paperKey;
+    if (ctx.source === "database") {
+      return "db:" + (ctx.databaseSheet || "") + ":" + paperKey;
+    }
+    if (ctx.source === "search") {
+      return "search:" + (ctx.searchId || "") + ":" + paperKey;
+    }
+    return paperKey;
+  }
+
+  /** 1 件対訳キャッシュから訳文を取り出す（未登録なら ""） */
+  function getCachedSingleTranslation(key) {
+    if (!key || !singleTranslationCache) return "";
+    return Object.prototype.hasOwnProperty.call(
+      singleTranslationCache,
+      key,
+    )
+      ? singleTranslationCache[key]
+      : "";
+  }
+
+  /** 1 件対訳キャッシュへ訳文を保存する */
+  function setCachedSingleTranslation(key, text) {
+    if (!key) return;
+    if (!singleTranslationCache) {
+      singleTranslationCache = Object.create(null);
+    }
+    singleTranslationCache[key] = text;
+  }
+
+  /** 1 件対訳キャッシュから該当キーの訳文を削除する（シート保存成功時の後始末） */
+  function deleteCachedSingleTranslation(key) {
+    if (!key || !singleTranslationCache) return;
+    if (Object.prototype.hasOwnProperty.call(singleTranslationCache, key)) {
+      delete singleTranslationCache[key];
+    }
+  }
+
+  /** 1 件対訳パネルへ「翻訳中…」表示を DOM で組み立てて描画する（innerHTML は使わない） */
+  function renderTranslationLoading(container) {
+    if (!container) return;
+    container.textContent = "";
+    container.classList.remove("is-empty", "is-structured");
+    const wrap = document.createElement("div");
+    wrap.className = "modal-translation-loading";
+    const icon = document.createElement("i");
+    icon.className = "fas fa-spinner fa-spin";
+    icon.setAttribute("aria-hidden", "true");
+    const textEl = document.createElement("span");
+    textEl.textContent = "翻訳中…";
+    wrap.appendChild(icon);
+    wrap.appendChild(textEl);
+    container.appendChild(wrap);
+  }
+
+  /**
+   * 翻訳パネルを開いた際、パネル上端がモーダル本文の表示範囲から外れていれば見える位置へスクロールする
+   * （下にスクロールして英語を読んでいた途中で T キー等を押したときに、上に出た日本語訳を見逃さないため）
+   */
+  function ensureTranslationPanelVisible() {
+    const modalBody = document.getElementById("paperModalBody");
+    const panelEl = document.getElementById("modal-paper-translation-panel");
+    if (!modalBody || !panelEl || panelEl.style.display === "none") return;
+
+    const bodyRect = modalBody.getBoundingClientRect();
+    const panelRect = panelEl.getBoundingClientRect();
+    const isAboveView = panelRect.top < bodyRect.top + 8;
+    const isBelowView = panelRect.top > bodyRect.bottom - 80;
+    if (!isAboveView && !isBelowView) return;
+
+    const anchorEl =
+      (typeof panelEl.closest === "function" &&
+        panelEl.closest(".paper-detail-abstract-section")) ||
+      panelEl;
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const targetTop = Math.max(
+      0,
+      modalBody.scrollTop + (anchorRect.top - bodyRect.top) - 12,
+    );
+    const prefersReducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (typeof modalBody.scrollTo === "function") {
+      modalBody.scrollTo({
+        top: targetTop,
+        behavior: prefersReducedMotion ? "auto" : "smooth",
+      });
+    } else {
+      modalBody.scrollTop = targetTop;
+    }
+  }
+
+  /**
+   * 要素を別の親へ付け替える（すでにその位置にあれば何もしない）。
+   * フォーカス中の要素を付け替えるとフォーカスが body へ落ちる（ボタンを押した直後に T を押した場合など）ため、付け直す
+   * @param {HTMLElement} el - 付け替える要素
+   * @param {HTMLElement|null} parent - 付け替え先の親（null なら何もしない）
+   * @param {HTMLElement|null} beforeEl - この要素の直前へ入れる（null なら末尾）
+   */
+  function moveElementKeepingFocus(el, parent, beforeEl) {
+    if (!el || !parent) return;
+    const nextEl = beforeEl || null;
+    if (el.parentElement === parent && el.nextElementSibling === nextEl) return;
+    const hadFocus = document.activeElement === el;
+    parent.insertBefore(el, nextEl);
+    if (hadFocus) {
+      try {
+        el.focus({ preventScroll: true });
+      } catch (e) {
+        el.focus();
+      }
+    }
+  }
+
+  /**
+   * 詳細モーダル 1 件対訳のボタン・注記・訳文パネル・原文サブヘッダーを現在の状態へ同期する
+   */
+  function syncModalTranslationUi() {
+    const toggleBtn = document.getElementById(
+      "toggleAbstractTranslationButton",
+    );
+    const toggleLabel = document.getElementById(
+      "toggleAbstractTranslationLabel",
+    );
+    const noteEl = document.getElementById("modal-translation-note");
+    const panelEl = document.getElementById("modal-paper-translation-panel");
+    const boxEl = document.getElementById("modal-paper-translation");
+    const copyTransBtn = document.getElementById("copyTranslationButton");
+    const titleTextEl = document.getElementById("modal-translation-title-text");
+    const originalHeaderEl = document.getElementById("modal-original-header");
+    const originalActionsEl = document.getElementById("modal-original-actions");
+    const translationActionsEl = document.getElementById(
+      "modal-translation-actions",
+    );
+    const abstractActionsEl = document.getElementById("modal-abstract-actions");
+    const copyAbstractBtn = document.getElementById("copyAbstractButton");
+    const copyAbstractLabelEl = document.getElementById(
+      "copyAbstractButtonLabel",
+    );
+
+    const paper = currentTranslationPaper;
+    const rawAbstract = window.normalizeDisplayAbstract(
+      paper && paper.Abstract,
+    );
+    const isEmpty = !rawAbstract;
+    const isAlreadyJapanese = !isEmpty && window.looksJapaneseText(rawAbstract);
+    // シートに保存済みの訳（PM_AbstractJa）があれば、サーバーを呼ばずにそれを出す
+    const savedTranslation = window.getSavedAbstractTranslation(paper);
+    const canTranslate =
+      Boolean(savedTranslation) || (!isEmpty && !isAlreadyJapanese);
+
+    if (noteEl) {
+      if (isAlreadyJapanese && !savedTranslation) {
+        noteEl.textContent =
+          appState.currentPaperSource === "database"
+            ? "このシートは翻訳済みのため原文がありません"
+            : "すでに日本語の抄録です";
+        noteEl.style.display = "inline";
+      } else {
+        noteEl.textContent = "";
+        noteEl.style.display = "none";
+      }
+    }
+
+    const isOpen = canTranslate && isTranslationPanelOpen;
+    // 訳があるか（シート保存済み、またはシート保存に失敗した一時表示の訳）と、翻訳中かでボタンの文言を変える。
+    // 未翻訳「アブストラクト翻訳」→ 翻訳中「翻訳中...」→ 翻訳済み「日本語訳を表示 / 隠す」
+    const hasTranslation = Boolean(
+      savedTranslation || getCachedSingleTranslation(currentTranslationPaperKey),
+    );
+    const isTranslating =
+      canTranslate &&
+      !hasTranslation &&
+      inFlightTranslationKeys.has(currentTranslationPaperKey);
+    if (toggleBtn) {
+      toggleBtn.disabled = !canTranslate;
+      toggleBtn.classList.toggle("is-active", isOpen && !isTranslating);
+      // 翻訳中は disabled にしない（押した直後のボタンからフォーカスが外れるため）。押しても何もしない
+      toggleBtn.classList.toggle("is-busy", isTranslating);
+      if (isTranslating) {
+        toggleBtn.setAttribute("aria-disabled", "true");
+        toggleBtn.setAttribute("aria-busy", "true");
+      } else {
+        toggleBtn.removeAttribute("aria-disabled");
+        toggleBtn.removeAttribute("aria-busy");
+      }
+      toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      toggleBtn.title = hasTranslation
+        ? "日本語訳の表示を切り替える（キーボード: T）"
+        : "アブストラクトを日本語に翻訳してシートに保存する（キーボード: T）";
+      const iconEl = toggleBtn.querySelector("i");
+      if (iconEl) {
+        iconEl.className = isTranslating
+          ? "fas fa-spinner fa-spin"
+          : "fas fa-language";
+      }
+    }
+    if (toggleLabel) {
+      if (isTranslating) {
+        toggleLabel.textContent = "翻訳中...";
+      } else if (!hasTranslation) {
+        toggleLabel.textContent = "アブストラクト翻訳 (T)";
+      } else {
+        toggleLabel.textContent = isOpen
+          ? "日本語訳を隠す (T)"
+          : "日本語訳を表示 (T)";
+      }
+    }
+
+    // 訳文（上）と原文（下）を並べている間は、原文側にも見出しと「原文をコピー」を分けて表示し、
+    // どちらのコピーボタンがどちらを対象としているか迷わないようにする
+    if (originalHeaderEl) {
+      originalHeaderEl.style.display = isOpen ? "flex" : "none";
+    }
+    if (copyAbstractBtn) {
+      moveElementKeepingFocus(
+        copyAbstractBtn,
+        isOpen ? originalActionsEl : abstractActionsEl,
+        null,
+      );
+      if (copyAbstractLabelEl) {
+        copyAbstractLabelEl.textContent = isOpen ? "原文をコピー" : "コピー";
+      }
+      copyAbstractBtn.setAttribute(
+        "aria-label",
+        isOpen ? "原文のアブストラクトをコピー" : "アブストラクトをコピー",
+      );
+    }
+    // トグルボタンも、開いている間は訳文の見出し行（「訳文をコピー」の左）へ移し、閉じたら見出し行（コピーの左）へ戻す。
+    // 隠したパネルの中にフォーカスを残さないよう、パネルを隠すより前に付け替える
+    if (toggleBtn) {
+      if (isOpen) {
+        moveElementKeepingFocus(
+          toggleBtn,
+          translationActionsEl,
+          copyTransBtn && copyTransBtn.parentElement === translationActionsEl
+            ? copyTransBtn
+            : null,
+        );
+      } else {
+        moveElementKeepingFocus(
+          toggleBtn,
+          abstractActionsEl,
+          copyAbstractBtn && copyAbstractBtn.parentElement === abstractActionsEl
+            ? copyAbstractBtn
+            : null,
+        );
+      }
+    }
+    // 開いている間は見出し行の操作欄が空になる（注記も出ない）ので隠す（スマホ幅で空の段が残らないように）
+    if (abstractActionsEl) {
+      abstractActionsEl.style.display = isOpen ? "none" : "";
+    }
+
+    if (!panelEl || !boxEl) return;
+    if (!isOpen) {
+      panelEl.style.display = "none";
+      if (copyTransBtn) copyTransBtn.style.display = "none";
+      return;
+    }
+
+    panelEl.style.display = "block";
+    if (titleTextEl) {
+      if (savedTranslation) {
+        titleTextEl.textContent = "日本語訳（シート保存済み）";
+      } else if (inFlightTranslationKeys.has(currentTranslationPaperKey)) {
+        titleTextEl.textContent = "日本語訳";
+      } else {
+        titleTextEl.textContent = "日本語訳（一時表示・シート未保存）";
+      }
+    }
+    if (savedTranslation) {
+      renderFormattedAbstract(boxEl, savedTranslation, "");
+      if (copyTransBtn) copyTransBtn.style.display = "inline-flex";
+      return;
+    }
+    const cached = getCachedSingleTranslation(currentTranslationPaperKey);
+    if (cached) {
+      renderFormattedAbstract(boxEl, cached, "");
+      if (copyTransBtn) copyTransBtn.style.display = "inline-flex";
+    } else if (inFlightTranslationKeys.has(currentTranslationPaperKey)) {
+      renderTranslationLoading(boxEl);
+      if (copyTransBtn) copyTransBtn.style.display = "none";
+    } else {
+      boxEl.textContent = "";
+      if (copyTransBtn) copyTransBtn.style.display = "none";
+    }
+  }
+
+  /**
+   * 論文を切り替えた際に対訳パネルの状態をリセットする
+   * シートに訳が保存されている論文は開いた状態、それ以外は閉じた状態にする
+   * （移動しただけで翻訳 API を呼ばない仕様。保存済みの訳は論文オブジェクトから読むだけ）
+   * @param {object} paper
+   * @param {object|null} [context] - { paper, source, index, databaseSheet, searchId, sourcePapers }
+   */
+  function resetModalTranslationState(paper, context) {
+    currentTranslationPaper = paper || null;
+    currentTranslationContext = context || null;
+    const rawPaperKey = window.buildSingleTranslationCacheKey(paper);
+    currentTranslationPaperKey = buildScopedTranslationKey(
+      currentTranslationContext,
+      rawPaperKey,
+    );
+    isTranslationPanelOpen = Boolean(window.getSavedAbstractTranslation(paper));
+    const boxEl = document.getElementById("modal-paper-translation");
+    if (boxEl) {
+      boxEl.textContent = "";
+      boxEl.classList.remove("is-empty", "is-structured");
+    }
+    syncModalTranslationUi();
+  }
+
+  /**
+   * 論文オブジェクトに訳（PM_AbstractJa）が入ったことを詳細モーダルへ知らせる（検索結果の一括翻訳から呼ぶ）。
+   * 詳細モーダルが開いていて、表示中の論文が paper と同じオブジェクトのときだけ対訳パネルを作り直す。
+   * 訳がある論文はパネルが開き、「日本語訳（シート保存済み）」と表示される（PubMed_Output に保存済みなので事実どおり）
+   * @param {object} paper
+   */
+  window.refreshPaperModalTranslation = function (paper) {
+    if (!paper || paper !== currentTranslationPaper) return;
+    const modalEl = document.getElementById("paperModal");
+    if (!modalEl || !modalEl.classList.contains("show")) return;
+    resetModalTranslationState(paper, currentTranslationContext);
+  };
+
+  /**
+   * 詳細モーダルで現在表示中の論文の 1 件対訳を切り替える（ボタン・キーボード T 共通）
+   * シートに保存済みの訳があれば開閉するだけ。一時キャッシュがあればサーバーを呼ばずに即座に表示し、
+   * どちらも無いときだけ translateSingleAbstract を呼ぶ（保存先が特定できれば PM_AbstractJa 列へ自動保存する）。
+   */
+  window.toggleCurrentPaperTranslation = function () {
+    const paper = currentTranslationPaper;
+    if (!paper) return;
+    if (window.getSavedAbstractTranslation(paper)) {
+      isTranslationPanelOpen = !isTranslationPanelOpen;
+      syncModalTranslationUi();
+      if (isTranslationPanelOpen) {
+        ensureTranslationPanelVisible();
+      }
+      return;
+    }
+    const rawAbstract = window.normalizeDisplayAbstract(paper.Abstract);
+    if (!rawAbstract || window.looksJapaneseText(rawAbstract)) return;
+
+    const ctx = currentTranslationContext;
+    const rawPaperKey = window.buildSingleTranslationCacheKey(paper);
+    const paperKey = buildScopedTranslationKey(ctx, rawPaperKey);
+    if (!paperKey) return;
+
+    // 翻訳中（ボタンは「翻訳中...」）は閉じない。前後移動で戻ってきてパネルが閉じていれば開いて「翻訳中…」を見せる
+    if (
+      inFlightTranslationKeys.has(paperKey) &&
+      !getCachedSingleTranslation(paperKey)
+    ) {
+      currentTranslationPaperKey = paperKey;
+      if (!isTranslationPanelOpen) {
+        isTranslationPanelOpen = true;
+        syncModalTranslationUi();
+        ensureTranslationPanelVisible();
+      }
+      return;
+    }
+
+    if (isTranslationPanelOpen && currentTranslationPaperKey === paperKey) {
+      isTranslationPanelOpen = false;
+      syncModalTranslationUi();
+      return;
+    }
+
+    currentTranslationPaperKey = paperKey;
+    isTranslationPanelOpen = true;
+
+    const cached = getCachedSingleTranslation(paperKey);
+    if (cached) {
+      syncModalTranslationUi();
+      ensureTranslationPanelVisible();
+      return;
+    }
+
+    const target = ctx
+      ? window.buildSingleTranslationTarget(paper, ctx.source, ctx.index)
+      : null;
+    const requestParams = { text: rawAbstract };
+    if (ctx && ctx.source === "search" && target) {
+      requestParams.source = "search";
+      requestParams.target = target;
+      if (ctx.searchId) {
+        requestParams.expectedSearchId = ctx.searchId;
+      }
+    } else if (ctx && ctx.source === "database" && ctx.databaseSheet && target) {
+      requestParams.source = "database";
+      requestParams.databaseSheet = ctx.databaseSheet;
+      requestParams.target = target;
+    }
+
+    const requestKey = paperKey;
+    const sent = window.callServer(
+      "translateSingleAbstract",
+      requestParams,
+      {
+        operation: "1件対訳",
+        // 参照系扱いのため exclusive は付けず、同一論文の連打だけ抑止する
+        // 実行中は押したボタンと対訳パネルに出るので、status は渡さない（右下のカードは「次の論文」を隠す）
+        lockKey: "translateSingleAbstract:" + requestKey,
+        onStart: function () {
+          inFlightTranslationKeys.add(requestKey);
+          if (currentTranslationPaperKey === requestKey) {
+            syncModalTranslationUi();
+            ensureTranslationPanelVisible();
+          }
+        },
+        onSuccess: function (response) {
+          inFlightTranslationKeys.delete(requestKey);
+          const resData = (response && response.data) || {};
+          const translated =
+            typeof resData.translated === "string" ? resData.translated : "";
+          const isSaved = resData.saved === true;
+          if (translated) {
+            if (isSaved) {
+              deleteCachedSingleTranslation(requestKey);
+              if (ctx && ctx.source === "search") {
+                window.applySingleSearchPaperTranslation(
+                  ctx.sourcePapers,
+                  ctx.index,
+                  translated,
+                );
+              } else if (ctx && ctx.source === "database") {
+                window.applySingleDatabasePaperTranslation(
+                  ctx.sourcePapers,
+                  ctx.databaseSheet,
+                  ctx.index,
+                  translated,
+                );
+              }
+              if (
+                currentTranslationPaper === paper &&
+                !window.getSavedAbstractTranslation(paper)
+              ) {
+                paper.PM_AbstractJa = translated;
+              }
+            } else {
+              setCachedSingleTranslation(requestKey, translated);
+              if (resData.saveWarning) {
+                window.showToast(
+                  "warning",
+                  "日本語訳を一時表示しました",
+                  resData.saveWarning,
+                  8000,
+                );
+              }
+            }
+          }
+          // 応答が届いた時点で表示中の論文と違えば、一覧反映／キャッシュ保存だけでモーダルには出さない。
+          // 同じ論文ならパネルを閉じていても同期する（ボタンの「翻訳中...」を「日本語訳を表示」へ戻すため）
+          const modalEl = document.getElementById("paperModal");
+          const modalOpen = Boolean(
+            modalEl && modalEl.classList.contains("show"),
+          );
+          if (
+            modalOpen &&
+            currentTranslationPaper === paper &&
+            currentTranslationPaperKey === requestKey
+          ) {
+            if (translated) {
+              syncModalTranslationUi();
+            } else {
+              isTranslationPanelOpen = false;
+              syncModalTranslationUi();
+            }
+          }
+        },
+        onError: function () {
+          inFlightTranslationKeys.delete(requestKey);
+          if (
+            currentTranslationPaper === paper &&
+            currentTranslationPaperKey === requestKey &&
+            !window.getSavedAbstractTranslation(currentTranslationPaper)
+          ) {
+            isTranslationPanelOpen = false;
+            syncModalTranslationUi();
+          }
+        },
+      },
+    );
+    if (!sent) {
+      if (!inFlightTranslationKeys.has(requestKey)) {
+        isTranslationPanelOpen = false;
+      }
+      syncModalTranslationUi();
+    }
+  };
+
+  /**
+   * 論文詳細モーダルを表示する（window. に公開）
+   * @param {object} paper - 論文オブジェクト
+   * @param {number} index - 一覧内の位置
+   * @param {string} source - "search" か "database"
+   */
+  window.showPaperDetails = function (paper, index, source) {
+    const modal = document.getElementById("paperModal");
+    if (!paper || !modal) return;
+
+    // 前の論文で押したコピーの完了表示を、次の論文に残さない
+    window.clearCopyFeedback();
+    appState.currentPaperIndex = index;
+    appState.currentPaperSource = source;
+    syncNeighborControls();
+
+    const setText = (id, value, fallback) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value || fallback;
+    };
+    const displayNo =
+      source === "database" &&
+      paper.No !== undefined &&
+      paper.No !== null &&
+      String(paper.No).trim() !== ""
+        ? paper.No
+        : index + 1;
+    setText("modal-paper-number", `#${displayNo}`, `#${index + 1}`);
+
+    const sourceBadge = document.getElementById("modal-paper-source-badge");
+    if (sourceBadge) {
+      sourceBadge.textContent =
+        source === "database"
+          ? appState.currentLoadedDatabaseSheet || "データベース"
+          : "検索結果";
+    }
+
+    setText("modal-paper-title", paper.Title, "タイトルなし");
+    setText("modal-paper-authors", paper.Authors, "著者不明");
+    setText("modal-paper-journal", paper.Journal, "ジャーナル不明");
+    setText("modal-paper-year", paper["Publication Year"], "年不明");
+
+    // 撤回情報バッジ（出版年の右。説明文は title とスクリーンリーダー向けの aria-label に回す）
+    const retractionBadge = document.getElementById("modal-retraction-badge");
+    if (retractionBadge) {
+      const badge = window.buildRetractionBadgeMeta(
+        paper.PM_RetractionStatus,
+        paper.PM_RetractionCheckedAt,
+      );
+      retractionBadge.className =
+        "modal-retraction-badge modal-retraction-badge--" + badge.modifier;
+      retractionBadge.textContent = "";
+      const icon = document.createElement("i");
+      icon.className = badge.icon;
+      icon.setAttribute("aria-hidden", "true");
+      const label = document.createElement("span");
+      label.textContent = badge.label;
+      retractionBadge.appendChild(icon);
+      retractionBadge.appendChild(label);
+      retractionBadge.title = badge.title;
+      retractionBadge.setAttribute("role", "note");
+      retractionBadge.setAttribute("aria-label", badge.label + "。" + badge.title);
+      retractionBadge.style.display = "";
+    }
+
+    // 研究デザインバッジと原文表示
+    const pubtypesWrap = document.getElementById("modal-paper-pubtypes");
+    const pubtypesRaw = document.getElementById("modal-paper-pubtypes-raw");
+    if (pubtypesWrap) {
+      pubtypesWrap.innerHTML = window.renderPubTypeBadgesHtml(paper.PM_PubTypes);
+    }
+    if (pubtypesRaw) {
+      const rawTypes = String(paper.PM_PubTypes || "").trim();
+      if (rawTypes) {
+        pubtypesRaw.textContent = `PubMed Publication Type: ${rawTypes}`;
+        pubtypesRaw.style.display = "";
+      } else {
+        pubtypesRaw.textContent = "";
+        pubtypesRaw.style.display = "none";
+      }
+    }
+
+    // アブストラクト表示（構造化抄録は見出し付きで整形）とコピーボタン制御
+    const abstractEl = document.getElementById("modal-paper-abstract");
+    const copyAbstractButton = document.getElementById("copyAbstractButton");
+    const rawAbstract = window.normalizeDisplayAbstract(paper.Abstract);
+    if (abstractEl) {
+      renderFormattedAbstract(abstractEl, rawAbstract, "アブストラクトなし");
+    }
+    if (copyAbstractButton) {
+      copyAbstractButton.disabled = !rawAbstract;
+    }
+    resetModalTranslationState(paper, {
+      paper: paper,
+      source: source,
+      index: index,
+      databaseSheet:
+        source === "database" ? appState.currentLoadedDatabaseSheet || "" : "",
+      searchId: source === "search" ? appState.currentSearchId || "" : "",
+      sourcePapers: window.getPaperList(source),
+    });
+
+    // 検索ワード（DB シート由来のみ表示）
+    const keywordRow = document.getElementById("modal-paper-keyword-row");
+    const keywordEl = document.getElementById("modal-paper-keyword");
+    const searchKeyword = paper.SearchKeyword
+      ? String(paper.SearchKeyword).trim()
+      : "";
+    if (keywordRow && keywordEl) {
+      if (searchKeyword) {
+        keywordEl.textContent = searchKeyword;
+        keywordRow.style.display = "";
+      } else {
+        keywordEl.textContent = "";
+        keywordRow.style.display = "none";
+      }
+    }
+
+    const setupLink = (id, url) => {
+      const link = document.getElementById(id);
+      if (!link) return false;
+      const safe = window.safeUrl(url);
+      link.href = safe || "#";
+      link.style.display = safe ? "inline-flex" : "none";
+      link.target = safe ? "_blank" : "_self";
+      if (safe) {
+        link.rel = "noopener noreferrer";
+      } else {
+        link.removeAttribute("rel");
+      }
+      return !!safe;
+    };
+    setupLink("modal-pubmed-link", paper["PubMed URL"]);
+    const hasPmc = setupLink("modal-pmc-link", paper["PMC URL"]);
+    setupLink("modal-doi-link", paper["DOI URL"]);
+
+    const pmcBadge = document.getElementById("modal-paper-pmc-badge");
+    if (pmcBadge) {
+      pmcBadge.style.display = hasPmc ? "inline-flex" : "none";
+    }
+    const linksSection = document.getElementById("modal-links-section");
+    if (linksSection) {
+      linksSection.style.display = "";
+    }
+
+    // 芋づる式探索（eLink）セクション: PMID を持つ論文のみ表示
+    const elinkSection = document.getElementById("modal-elink-section");
+    if (elinkSection) {
+      const hasPmid = Boolean(window.getPaperPmid(paper));
+      elinkSection.style.display = hasPmid ? "" : "none";
+    }
+
+    syncModalSelectionButton();
+
+    const wasOpen = modal.classList.contains("show");
+    modal.classList.add("show");
+    const modalBody = document.getElementById("paperModalBody");
+    if (modalBody) modalBody.scrollTop = 0;
+    const modalContent = modal.querySelector(".modal-content");
+    if (modalContent) modalContent.scrollTop = 0;
+    if (wasOpen) restoreModalBodyFocusIfLost();
+  };
+
+  /**
+   * 論文詳細モーダルで前後の論文へ移動する
+   * @param {number} offset - -1（前）または +1（次）
+   */
+  window.showNeighborPaper = function (offset) {
+    const list = window.getPaperList(appState.currentPaperSource);
+    // 表示中に一覧が裏で再読み込みされると添字がずれるので、表示中の論文の今の位置に合わせる
+    // （その論文自体が一覧から消えていたら、元の位置から動く）
+    const displayedIndex = window.findPaperIndex(list, currentTranslationPaper);
+    if (displayedIndex !== -1) {
+      appState.currentPaperIndex = displayedIndex;
+      // 今の位置が端なら下で移動せずに終わるので、ボタンと件数もここで合わせておく
+      syncNeighborControls();
+      restoreModalBodyFocusIfLost();
+    }
+    let newIndex = appState.currentPaperIndex + offset;
+    const visibleIndices = getVisibleIndicesForSource(appState.currentPaperSource);
+    const pos = visibleIndices.indexOf(appState.currentPaperIndex);
+    if (pos !== -1) {
+      const nextPos = pos + offset;
+      if (nextPos < 0 || nextPos >= visibleIndices.length) return;
+      newIndex = visibleIndices[nextPos];
+    }
+    if (newIndex >= 0 && newIndex < list.length && list[newIndex]) {
+      window.showPaperDetails(
+        list[newIndex],
+        newIndex,
+        appState.currentPaperSource,
+      );
+    }
+  };
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    // モーダル要素
+    const modalToggleSelectCheckbox = document.getElementById(
+      "modal-toggle-select-checkbox",
+    );
+    const prevPaperButton = document.getElementById("prevPaperButton");
+    const nextPaperButton = document.getElementById("nextPaperButton");
+
+    if (modalToggleSelectCheckbox) {
+      modalToggleSelectCheckbox.addEventListener("change", function () {
+        window.toggleCurrentPaperSelection();
+      });
+    }
+
+    // --- 前の論文・次の論文ボタン ---
+    if (prevPaperButton) {
+      prevPaperButton.addEventListener("click", () =>
+        window.showNeighborPaper(-1),
+      );
+    }
+    if (nextPaperButton) {
+      nextPaperButton.addEventListener("click", () =>
+        window.showNeighborPaper(1),
+      );
+    }
+
+    // --- 論文詳細モーダル：アブストラクトコピーボタン ---
+    const copyAbstractButton = document.getElementById("copyAbstractButton");
+    if (copyAbstractButton) {
+      copyAbstractButton.addEventListener("click", function () {
+        const currentPaper = window.getDisplayedPaper();
+        const text = window.normalizeDisplayAbstract(
+          currentPaper && currentPaper.Abstract,
+        );
+        window.copyTextToClipboard(text, {
+          label: isTranslationPanelOpen
+            ? "原文のアブストラクト"
+            : "アブストラクト",
+          feedbackButton: copyAbstractButton,
+        });
+      });
+    }
+
+    // --- 論文詳細モーダル：1件対訳トグルボタン＆訳文コピーボタン ---
+    const toggleAbstractTranslationButton = document.getElementById(
+      "toggleAbstractTranslationButton",
+    );
+    if (toggleAbstractTranslationButton) {
+      toggleAbstractTranslationButton.addEventListener("click", function () {
+        window.toggleCurrentPaperTranslation();
+      });
+    }
+    const copyTranslationButton = document.getElementById(
+      "copyTranslationButton",
+    );
+    if (copyTranslationButton) {
+      copyTranslationButton.addEventListener("click", function () {
+        const translated =
+          window.getSavedAbstractTranslation(currentTranslationPaper) ||
+          getCachedSingleTranslation(currentTranslationPaperKey);
+        window.copyTextToClipboard(translated, {
+          label: "日本語訳",
+          feedbackButton: copyTranslationButton,
+        });
+      });
+    }
+
+    // --- 論文詳細モーダル：1件ワンクリック引用コピー（Vancouver 形式） ---
+    const copyCitationButton = document.getElementById("copyCitationButton");
+    if (copyCitationButton) {
+      /**
+       * 引用を組み立ててコピーする
+       * 簡易生成になったときと、書誌の取得中に別の論文へ移ったときは、ボタンの表示では伝わらないので通知で伝える
+       * @param {object} paper - コピーする論文
+       * @param {object|null} metadata - 取得した書誌（無ければ null）
+       */
+      const copyCitation = function (paper, metadata) {
+        const merged = window.mergePaperWithCitationMetadata(paper, metadata);
+        const canUseButton =
+          !merged.citationFallback && paper === window.getDisplayedPaper();
+        window.copyTextToClipboard(window.formatPaperToVancouver(merged), {
+          label: merged.citationFallback
+            ? "引用（シート値から簡易生成）"
+            : "引用（Vancouver形式）",
+          feedbackButton: canUseButton ? copyCitationButton : undefined,
+        });
+      };
+
+      copyCitationButton.addEventListener("click", function () {
+        const currentPaper = window.getDisplayedPaper();
+        if (!currentPaper) return;
+
+        const pmid = window.getPaperPmid(currentPaper);
+        const cached = pmid ? appState.citationMetadataCache[pmid] : null;
+        const hasStructured =
+          Array.isArray(currentPaper.StructuredAuthors) &&
+          currentPaper.StructuredAuthors.length > 0;
+
+        if (hasStructured || cached || !pmid) {
+          copyCitation(currentPaper, cached);
+          return;
+        }
+
+        window.callServer(
+          "fetchCitationMetadataChunk",
+          { pmids: [pmid] },
+          {
+            operation: "引用書誌取得",
+            // 詳細モーダルからの 1 件取得は参照系（排他ジョブ実行中でも使える）
+            lockKey: "citationSingle:" + pmid,
+            status: "引用書誌を取得中...",
+            quiet: true,
+            onSuccess: function (response) {
+              const map =
+                response && response.data && response.data.metadataByPmid
+                  ? response.data.metadataByPmid
+                  : {};
+              if (map[pmid]) {
+                appState.citationMetadataCache[pmid] = map[pmid];
+              }
+              copyCitation(currentPaper, map[pmid]);
+            },
+            onError: function () {
+              copyCitation(currentPaper, null);
+            },
+          },
+        );
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

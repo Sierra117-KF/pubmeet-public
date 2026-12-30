@@ -1,0 +1,1827 @@
+<script>
+  // ============================================================
+  // html_js_search_formula.html
+  // 責務: 検索フォーム（発行年プリセット・新着差分チップ・検索条件の収集と反映）、検索式ワークベンチ
+  //       （生成プレビュー・件数確認・AI 調整・自動修正の表示と取り消し・式のコピー）、
+  //       チャット AI の回答・自作の検索式の取り込みパネル（指示文のコピー・貼り付け・件数確認への受け渡し）、
+  //       再読み込みに備えた検索条件とパネルの開閉の保存と復元
+  //
+  // - 件数確認済みの検索式プレビュー（appState.currentFormulaPreview）を書き換えるのはこのファイルだけ。
+  //   新着差分の状態（searchDeltaState）はこのファイルの中だけで使う
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // 検索履歴からの「この日以降の新着を確認」で設定される新着差分フィルタ状態（{ entrezDateFrom, baseSearchId } | null）
+  let searchDeltaState = null;
+  // 件数確認中（showFormulaCountLoading〜結果反映または失敗）のあいだは true。
+  // 通信中にフォームや検索式を編集しても、ローディング表示と実行ボタンの汎用ラベルを上書きさせないために使う
+  let isFormulaCountLoading = false;
+  // 取り込みパネルの表示状態: "closed"（何も出さない）/ "open"（全体）/ "folded"（取り込み済みの 1 行だけ）
+  let chatFormulaPanelState = "closed";
+  // 修正用の指示文でパネルを開いているときの、その指示文（検索式を新しく作るときは ""）
+  let activeRefinePrompt = "";
+
+  /** 検索条件とパネルの開閉を保存する sessionStorage のキー（タブを閉じると消える） */
+  const SEARCH_FORM_DRAFT_STORAGE_KEY = "pubmeet.searchFormDraft";
+
+  /**
+   * 検索条件と取り込みパネルの開閉を保存する
+   * スマホでチャット AI から戻ったときに、ブラウザがページを読み込み直して入力が消えることへの備え。
+   * 保存できない環境（ストレージの無効化など）では何もしない。
+   */
+  function saveSearchFormDraft() {
+    if (typeof window.collectSearchParams !== "function") return;
+    try {
+      window.sessionStorage.setItem(
+        SEARCH_FORM_DRAFT_STORAGE_KEY,
+        window.serializeSearchFormDraft(
+          window.collectSearchParams(),
+          chatFormulaPanelState === "open",
+        ),
+      );
+    } catch (_e) {
+      // 保存は補助なので、失敗しても検索は続けられる
+    }
+  }
+
+  /** @returns {{ params: object, isPanelOpen: boolean }|null} 保存した内容。無い・読めないときは null */
+  function loadSearchFormDraft() {
+    try {
+      return window.parseSearchFormDraft(
+        window.sessionStorage.getItem(SEARCH_FORM_DRAFT_STORAGE_KEY),
+      );
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  /**
+   * チャット AI の回答・自作の検索式の取り込みパネルの表示を切り替える
+   * @param {"closed"|"open"|"folded"} state
+   */
+  function setChatFormulaPanelState(state) {
+    chatFormulaPanelState = state;
+    const section = document.getElementById("chat-formula-section");
+    if (!section) return;
+    section.classList.toggle("is-folded", state === "folded");
+    section.style.display = state === "closed" ? "none" : "block";
+    if (state !== "closed") section.classList.add("is-visible");
+    saveSearchFormDraft();
+  }
+
+  /**
+   * パネルで扱う指示文。修正用で開いていればその指示文、そうでなければ今のフォームの値で作ったもの
+   * （キーワードが空か、起動時データが無ければ ""）
+   */
+  function buildCurrentChatPrompt() {
+    if (activeRefinePrompt) return activeRefinePrompt;
+    const keywordInput = document.getElementById("keyword-main");
+    const authorInput = document.getElementById("keyword-author");
+    return window.buildChatFormulaPrompt(
+      keywordInput ? keywordInput.value : "",
+      authorInput ? authorInput.value : "",
+    );
+  }
+
+  /** 開いている「指示文を表示」の中身を今の指示文に合わせ、指示文を作れるようになったら案内を消す */
+  function syncChatPromptView() {
+    const prompt = buildCurrentChatPrompt();
+    const notice = document.getElementById("chat-formula-prompt-notice");
+    const details = document.getElementById("chat-formula-prompt-details");
+    const textEl = document.getElementById("chat-formula-prompt-text");
+    if (prompt && notice) notice.textContent = "";
+    // 同じ値でも入れ直すと、手でコピーするための選択が外れるブラウザがある
+    if (textEl && details && details.open && textEl.value !== prompt) {
+      textEl.value = prompt;
+    }
+  }
+
+  /**
+   * パネルで扱う指示文を切り替える（パネルを開くボタンは、必ず最初に呼ぶ）
+   * @param {string} refinePrompt - 修正用の指示文。検索式を新しく作るときは ""
+   */
+  function setActiveRefinePrompt(refinePrompt) {
+    activeRefinePrompt = refinePrompt;
+    const titleEl = document.getElementById("chat-formula-title");
+    if (titleEl) {
+      titleEl.textContent = refinePrompt
+        ? "チャットAIで検索式を修正"
+        : "チャットAIで検索式を作成";
+    }
+    syncChatPromptView();
+  }
+
+  /**
+   * 畳んだ「検索式を取り込みました」の行を、ワークベンチの式が外部入力でなくなったら消す
+   * （検索式の生成・AI 調整・履歴や一時保管の復元で式が入れ替わったとき）。
+   * 開いているときは、貼り付け途中の内容を消さないよう何もしない。
+   */
+  function closeFoldedChatFormulaPanelIfReplaced() {
+    if (chatFormulaPanelState !== "folded") return;
+    const preview = appState.currentFormulaPreview;
+    const isExternal =
+      preview &&
+      preview.searchModel === window.getExternalFormulaConfig().modelLabel;
+    if (!isExternal) setChatFormulaPanelState("closed");
+  }
+
+  /**
+   * 実行ボタンのラベル（#executeFormulaButtonLabel）を、件数確認済みの検索式プレビューと stale の状態から更新する
+   * ラベルの更新はこの関数に集約する。ボタン本体の textContent を書き換えるとアイコン（<i>）が消えるため、span だけを書き換える。
+   * 上限は起動時データ（getAppLimits）だけから読み、サーバーの応答や履歴の値は使わない。
+   * @param {{ isModified?: boolean, isLoading?: boolean, countFailed?: boolean }} [opts]
+   */
+  function syncExecuteFormulaButtonLabel(opts) {
+    const labelEl = document.getElementById("executeFormulaButtonLabel");
+    if (!labelEl) return;
+    if (
+      typeof window.formatExecuteFormulaButtonLabel !== "function" ||
+      typeof window.getAppLimits !== "function"
+    ) {
+      labelEl.textContent = "この検索式で論文を取得";
+      return;
+    }
+    const o = opts || {};
+    const preview = appState.currentFormulaPreview;
+    const totalCount =
+      preview && typeof preview.totalCount === "number"
+        ? preview.totalCount
+        : null;
+    labelEl.textContent = window.formatExecuteFormulaButtonLabel(
+      totalCount,
+      window.getAppLimits().maxSearchResults,
+      {
+        isHistorical: Boolean(preview && preview.isHistorical),
+        isModified: Boolean(o.isModified),
+        countFailed: Boolean(o.countFailed || (preview && preview.countFailed)),
+        isLoading: Boolean(o.isLoading),
+      },
+    );
+  }
+
+  /**
+   * 今の検索式プレビューに使える、チャット AI に渡す修正用の指示文を返す
+   * 指示文には件数確認した時点の式・件数・警告が入っているので、古くなったら使わせない。
+   * @param {{ isModified?: boolean, isLoading?: boolean, countFailed?: boolean }} [opts]
+   * @returns {string} 使えなければ ""
+   */
+  function getUsableChatRefinePrompt(opts) {
+    const o = opts || {};
+    const preview = appState.currentFormulaPreview;
+    if (!preview || preview.isHistorical || preview.countFailed) return "";
+    if (o.isModified || o.isLoading || o.countFailed) return "";
+    return preview.chatRefinePrompt || "";
+  }
+
+  /**
+   * 件数確認の状態で変わる操作（実行ボタンのラベル・修正用の指示文のコピー・パネルで扱う指示文）をまとめて更新する
+   * @param {{ isModified?: boolean, isLoading?: boolean, countFailed?: boolean }} [opts]
+   */
+  function syncFormulaPreviewActions(opts) {
+    syncExecuteFormulaButtonLabel(opts);
+    const usablePrompt = getUsableChatRefinePrompt(opts);
+    const refineRow = document.getElementById("formula-chat-refine");
+    if (refineRow) refineRow.style.display = usablePrompt ? "flex" : "none";
+    // 式の差し替え・編集で古くなった修正用の指示文を、パネルからコピーさせない（確認中は結果が出るまで待つ）
+    const isLoading = Boolean(opts && opts.isLoading);
+    if (!isLoading && activeRefinePrompt && activeRefinePrompt !== usablePrompt) {
+      setActiveRefinePrompt("");
+    }
+  }
+
+  // 編集モーダルを開いた時点の検索式（書き換えたかどうかの判定に使う）
+  let formulaEditorInitialValue = "";
+
+  /** 確定済みの検索式を編集モーダルに写して開く（検索式が空で処理を始められないときにも使う） */
+  window.openFormulaEditor = function () {
+    const modal = document.getElementById("formulaEditorModal");
+    const editorInput = document.getElementById("formula-editor-input");
+    const formulaInput = document.getElementById("search-formula");
+    if (!modal || !editorInput || !formulaInput) return;
+    editorInput.value = formulaInput.value;
+    formulaEditorInitialValue = editorInput.value;
+    modal.classList.add("show");
+  };
+
+  /** 検索 UI 全体（検索式ワークベンチ＋検索結果）を初期化する */
+  window.resetSearchUI = function () {
+    const formulaSection = document.getElementById("formula-section");
+    const searchFormulaInput = document.getElementById("search-formula");
+    const summaryEl = document.getElementById("formula-preview-summary");
+    const totalBadgeEl = document.getElementById("formula-total-count-badge");
+    const staleNotice = document.getElementById("formula-stale-notice");
+    const omittedBanner = document.getElementById("formula-omitted-banner");
+    const warningsBox = document.getElementById("formula-pubmed-warnings");
+    const customInput = document.getElementById("formula-refine-instruction");
+    const deltaChipWrap = document.getElementById("formula-delta-chip-wrap");
+    const deltaChipText = document.getElementById("formula-delta-chip-text");
+    const editorModal = document.getElementById("formulaEditorModal");
+
+    // 前回の検索結果の読み込み中に開かれた編集モーダルを残すと、復元した検索式を古い下書きで上書きできてしまう
+    if (editorModal) editorModal.classList.remove("show");
+    if (formulaSection) formulaSection.style.display = "none";
+    if (searchFormulaInput) searchFormulaInput.value = "";
+    if (summaryEl) {
+      summaryEl.style.display = "none";
+      summaryEl.classList.remove("is-stale");
+    }
+    if (totalBadgeEl) {
+      totalBadgeEl.classList.remove("is-zero", "is-over-limit");
+      totalBadgeEl.textContent = "総ヒット数: 0件";
+    }
+    if (staleNotice) staleNotice.style.display = "none";
+    if (omittedBanner) {
+      omittedBanner.style.display = "none";
+      omittedBanner.classList.remove("is-stale");
+    }
+    if (warningsBox) warningsBox.style.display = "none";
+    if (customInput) customInput.value = "";
+    if (deltaChipWrap) deltaChipWrap.style.display = "none";
+    if (deltaChipText) deltaChipText.textContent = "";
+    searchDeltaState = null;
+    isFormulaCountLoading = false;
+    appState.currentFormulaPreview = null;
+    closeFoldedChatFormulaPanelIfReplaced();
+    syncFormulaPreviewActions();
+
+    window.resetSearchResultsUI();
+  };
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    const databaseSheetInput = document.getElementById("database-sheet");
+    const keywordMainInput = document.getElementById("keyword-main");
+    const keywordAuthorInput = document.getElementById("keyword-author");
+    const keywordTypeSelect = document.getElementById("keyword-type");
+    const keywordYearPresetSelect = document.getElementById(
+      "keyword-year-preset",
+    );
+    const keywordYearInput = document.getElementById("keyword-year");
+    const keywordFreeSelect = document.getElementById("keyword-free");
+    const searchSortSelect = document.getElementById("search-sort");
+    const searchFormulaModelSelect = document.getElementById(
+      "search-formula-model",
+    );
+    const searchFormulaEffortSelect = document.getElementById(
+      "search-formula-effort",
+    );
+
+    const searchForm = document.getElementById("pubmed-search-form");
+    const previewFormulaButton = document.getElementById("previewFormulaButton");
+
+    // 検索式ワークベンチ要素
+    const formulaSection = document.getElementById("formula-section");
+    const searchFormulaInput = document.getElementById("search-formula");
+    const formulaPreviewSummary = document.getElementById(
+      "formula-preview-summary",
+    );
+    const formulaTotalCountBadge = document.getElementById(
+      "formula-total-count-badge",
+    );
+    const formulaAppliedFilters = document.getElementById(
+      "formula-applied-filters",
+    );
+    const formulaManualDateNote = document.getElementById(
+      "formula-manual-date-note",
+    );
+    const formulaStaleNotice = document.getElementById("formula-stale-notice");
+    const formulaStaleNoticeText = document.getElementById(
+      "formula-stale-notice-text",
+    );
+    const formulaAutoFixBanner = document.getElementById(
+      "formula-autofix-banner",
+    );
+    const formulaAutoFixText = document.getElementById("formula-autofix-text");
+    const revertAutoFixButton = document.getElementById("revertAutoFixButton");
+    const formulaOmittedBanner = document.getElementById(
+      "formula-omitted-banner",
+    );
+    const formulaOmittedText = document.getElementById("formula-omitted-text");
+    const omittedBannerNarrowButton = document.getElementById(
+      "omittedBannerNarrowButton",
+    );
+    const formulaPubmedWarnings = document.getElementById(
+      "formula-pubmed-warnings",
+    );
+    const formulaPubmedWarningsList = document.getElementById(
+      "formula-pubmed-warnings-list",
+    );
+    const openFormulaEditorButton = document.getElementById(
+      "openFormulaEditorButton",
+    );
+    const formulaEditorModal = document.getElementById("formulaEditorModal");
+    const formulaEditorInput = document.getElementById("formula-editor-input");
+    const closeFormulaEditorModalBtn = document.getElementById(
+      "closeFormulaEditorModal",
+    );
+    const cancelFormulaEditorButton = document.getElementById(
+      "cancelFormulaEditorButton",
+    );
+    const recountFormulaButton = document.getElementById("recountFormulaButton");
+    const countFormulaButton = document.getElementById("countFormulaButton");
+    const narrowFormulaButton = document.getElementById("narrowFormulaButton");
+    const broadenFormulaButton = document.getElementById("broadenFormulaButton");
+    const executeFormulaButton = document.getElementById("executeFormulaButton");
+    const formulaRefineInstructionInput = document.getElementById(
+      "formula-refine-instruction",
+    );
+    const customRefineFormulaButton = document.getElementById(
+      "customRefineFormulaButton",
+    );
+    const copyFormulaButton = document.getElementById("copyFormula");
+    const formulaDeltaChipWrap = document.getElementById(
+      "formula-delta-chip-wrap",
+    );
+    const formulaDeltaChipText = document.getElementById(
+      "formula-delta-chip-text",
+    );
+    const clearFormulaDeltaButton = document.getElementById(
+      "clearFormulaDeltaButton",
+    );
+
+    // チャット AI の回答・自作の検索式の取り込みパネル要素
+    const openChatFormulaButton = document.getElementById(
+      "openChatFormulaButton",
+    );
+    const chatFormulaSection = document.getElementById("chat-formula-section");
+    const reopenChatFormulaButton = document.getElementById(
+      "reopenChatFormulaButton",
+    );
+    const closeChatFormulaButton = document.getElementById(
+      "closeChatFormulaButton",
+    );
+    const chatPromptNotice = document.getElementById(
+      "chat-formula-prompt-notice",
+    );
+    const chatFormulaInput = document.getElementById("chat-formula-input");
+    const chatFormulaStatus = document.getElementById("chat-formula-status");
+    const submitChatFormulaButton = document.getElementById(
+      "submitChatFormulaButton",
+    );
+    const submitChatFormulaButtonLabel = document.getElementById(
+      "submitChatFormulaButtonLabel",
+    );
+    const readClipboardFormulaButton = document.getElementById(
+      "readClipboardFormulaButton",
+    );
+    const chatFormulaPasteActions = document.getElementById(
+      "chat-formula-paste-actions",
+    );
+    const toggleChatFormulaManualButton = document.getElementById(
+      "toggleChatFormulaManualButton",
+    );
+    const chatFormulaManual = document.getElementById("chat-formula-manual");
+    const copyChatPromptButton = document.getElementById(
+      "copyChatPromptButton",
+    );
+    const chatPromptDetails = document.getElementById(
+      "chat-formula-prompt-details",
+    );
+    const chatPromptText = document.getElementById("chat-formula-prompt-text");
+    const copyChatRefineButton = document.getElementById(
+      "copyChatRefineButton",
+    );
+
+    // 検索結果プレビュー要素
+    const resultsOmittedNarrowButton = document.getElementById(
+      "resultsOmittedNarrowButton",
+    );
+
+    // --- 発行年プリセット切替 UI ---
+    function syncYearCustomInputVisibility() {
+      if (!keywordYearPresetSelect || !keywordYearInput) return;
+      const isCustom = keywordYearPresetSelect.value === "custom";
+      keywordYearInput.style.display = isCustom ? "" : "none";
+      if (!isCustom) {
+        keywordYearInput.required = false;
+      }
+    }
+    if (keywordYearPresetSelect) {
+      keywordYearPresetSelect.addEventListener("change", function () {
+        syncYearCustomInputVisibility();
+        if (keywordYearPresetSelect.value === "custom" && keywordYearInput) {
+          keywordYearInput.focus();
+        }
+      });
+      syncYearCustomInputVisibility();
+    }
+
+    // --- 新着差分（[edat]）チップの表示同期と状態更新 ---
+    function syncSearchDeltaChip() {
+      const state = searchDeltaState;
+      if (!formulaDeltaChipWrap || !formulaDeltaChipText) return;
+      if (state && state.entrezDateFrom) {
+        const basePart = state.baseSearchId
+          ? `（基準: ${state.baseSearchId}）`
+          : "";
+        formulaDeltaChipText.textContent = `新着差分: ${state.entrezDateFrom} 以降${basePart}`;
+        formulaDeltaChipWrap.style.display = "flex";
+      } else {
+        formulaDeltaChipText.textContent = "";
+        formulaDeltaChipWrap.style.display = "none";
+      }
+    }
+
+    function setSearchDeltaState(state, opts) {
+      const o = opts || {};
+      if (state && state.entrezDateFrom) {
+        searchDeltaState = {
+          entrezDateFrom: String(state.entrezDateFrom).trim(),
+          baseSearchId: state.baseSearchId
+            ? String(state.baseSearchId).trim()
+            : "",
+        };
+      } else {
+        searchDeltaState = null;
+      }
+      syncSearchDeltaChip();
+      if (!o.skipStaleSync) {
+        syncFormulaStaleState();
+      }
+    }
+    window.setSearchDeltaState = setSearchDeltaState; // html_js_search_results / html_js_search_history からも呼ぶ
+
+    if (clearFormulaDeltaButton) {
+      clearFormulaDeltaButton.addEventListener("click", function () {
+        setSearchDeltaState(null);
+      });
+    }
+
+    // --- フォームから検索条件を集める ---
+    function collectSearchParams(opts) {
+      const includeDelta = Boolean(opts && opts.includeDelta);
+      const yearPreset = keywordYearPresetSelect
+        ? keywordYearPresetSelect.value
+        : "last_10";
+      const params = {
+        keyword: keywordMainInput ? keywordMainInput.value.trim() : "",
+        author: keywordAuthorInput ? keywordAuthorInput.value.trim() : "",
+        paperType: keywordTypeSelect ? keywordTypeSelect.value : "",
+        yearPreset: yearPreset,
+        yearRange:
+          yearPreset === "custom" && keywordYearInput
+            ? keywordYearInput.value.trim()
+            : "",
+        fullTextFree: keywordFreeSelect ? keywordFreeSelect.value : "",
+        sort: searchSortSelect ? searchSortSelect.value : "relevance",
+      };
+      if (
+        includeDelta &&
+        searchDeltaState &&
+        searchDeltaState.entrezDateFrom
+      ) {
+        params.entrezDateFrom = searchDeltaState.entrezDateFrom;
+        params.deltaBaseSearchId = searchDeltaState.baseSearchId || "";
+      }
+      return params;
+    }
+    window.collectSearchParams = collectSearchParams; // html_js_search_results / html_js_search_pipeline からも呼ぶ
+
+    // --- フォームへ検索条件を反映する（一時保管復元・検索履歴復元で共用） ---
+    function applySearchParamsToForm(p, databaseSheet) {
+      if (!p || typeof p !== "object") return;
+      if (keywordMainInput) keywordMainInput.value = p.keyword || "";
+      if (keywordAuthorInput) keywordAuthorInput.value = p.author || "";
+
+      const setSelectIfExists = function (selectEl, val) {
+        if (!selectEl) return;
+        const target = val === undefined || val === null ? "" : String(val);
+        const exists = Array.from(selectEl.options).some(
+          (opt) => opt.value === target,
+        );
+        if (exists) selectEl.value = target;
+      };
+
+      setSelectIfExists(keywordTypeSelect, p.paperType || "");
+      setSelectIfExists(keywordFreeSelect, p.fullTextFree || "");
+      setSelectIfExists(searchSortSelect, p.sort || "relevance");
+
+      const preset = p.yearPreset || "last_10";
+      setSelectIfExists(keywordYearPresetSelect, preset);
+      if (keywordYearInput) {
+        keywordYearInput.value = preset === "custom" ? p.yearRange || "" : "";
+      }
+      syncYearCustomInputVisibility();
+
+      // 保存先は、未選択で検索結果も出ていないときだけ補う。スクリプトで値を入れても change は起きないので、
+      // 表示中の結果の保存先を変えると、保存済みの照合が元のシートのまま別のシートへ保存してしまう
+      if (
+        databaseSheet &&
+        databaseSheetInput &&
+        !databaseSheetInput.value.trim() &&
+        appState.currentSearchResults.length === 0
+      ) {
+        setSelectIfExists(databaseSheetInput, databaseSheet);
+      }
+      // スクリプトで値を入れても input は起きないので、表示中の指示文と保存する検索条件をここで合わせる
+      syncChatPromptView();
+      saveSearchFormDraft();
+    }
+    window.applySearchParamsToForm = applySearchParamsToForm; // html_js_search_results / html_js_search_history からも呼ぶ
+
+    // --- 検索条件をスペース区切りの文字列へまとめる（DB の Search Word 列用） ---
+    function formatSearchQuery(searchParams) {
+      const p = searchParams || {};
+      const freeLabelMap = {
+        pmc: "PMC全文公開のみ",
+        free: "全文フリー",
+      };
+      const rawFree = p.fullTextFree ? String(p.fullTextFree).trim() : "";
+      const freeLabel = freeLabelMap[rawFree.toLowerCase()] || rawFree;
+      const yearText =
+        p.yearPreset === "all"
+          ? "全期間"
+          : p.yearPreset === "last_5"
+            ? "過去5年"
+            : p.yearRange || "";
+      return [p.keyword, p.author, p.paperType, freeLabel, yearText]
+        .map((v) => (v ? String(v).trim() : ""))
+        .filter((v) => v !== "")
+        .join(" ");
+    }
+    window.formatSearchQuery = formatSearchQuery; // html_js_search_results からも呼ぶ
+
+    // --- 動的表示したセクションを確実に可視状態にする ---
+    function revealSection(el) {
+      if (!el) return;
+      el.style.display = "block";
+      el.classList.add("is-visible");
+    }
+    window.revealSection = revealSection; // html_js_search_results からも呼ぶ
+
+    // --- 件数確認後に検索式・フィルタ条件が変わっていないか検知して表示を同期する ---
+    function syncFormulaStaleState() {
+      // 件数確認の通信中に式やフィルタを編集しても、ローディング表示と汎用ラベルを壊さない
+      // （完了時に applyFormulaWorkbenchState が開始時の署名と現在のフォーム値を照合して反映する）
+      if (isFormulaCountLoading) {
+        syncFormulaPreviewActions({ isLoading: true });
+        return;
+      }
+      const preview = appState.currentFormulaPreview;
+      if (!preview || !formulaPreviewSummary) {
+        // 件数確認済みの式が無いときは汎用のラベルに戻す
+        syncFormulaPreviewActions();
+        return;
+      }
+      const currentFormula = searchFormulaInput
+        ? searchFormulaInput.value
+        : "";
+      const currentSig = window.buildFormulaConditionSignature(
+        currentFormula,
+        collectSearchParams({ includeDelta: true }),
+      );
+      const isModified =
+        Boolean(preview.conditionSignature) &&
+        currentSig !== preview.conditionSignature;
+      const isHistorical = Boolean(preview.isHistorical);
+      const isCountFailed = Boolean(preview.countFailed);
+      const isStale = isModified || isHistorical || isCountFailed;
+
+      formulaPreviewSummary.classList.toggle("is-stale", isStale);
+      if (formulaOmittedBanner) {
+        formulaOmittedBanner.classList.toggle("is-stale", isStale);
+      }
+      if (formulaStaleNotice && formulaStaleNoticeText) {
+        if (isCountFailed) {
+          formulaStaleNoticeText.textContent =
+            "中核検索式は保持されています。PubMed のヒット件数を再確認してください。";
+          formulaStaleNotice.style.display = "flex";
+        } else if (isModified) {
+          formulaStaleNoticeText.textContent =
+            "検索条件が変更されました（表示中の件数・警告は変更前の結果です）。最新の件数を再確認してください。";
+          formulaStaleNotice.style.display = "flex";
+        } else if (isHistorical) {
+          formulaStaleNoticeText.textContent =
+            "履歴記録時点の件数を表示しています。最新の件数を再確認してください。";
+          formulaStaleNotice.style.display = "flex";
+        } else {
+          formulaStaleNoticeText.textContent = "";
+          formulaStaleNotice.style.display = "none";
+        }
+      }
+      // 件数確認・AI 調整・自動修正・元の式に戻す・取得完了・復元・式やフィルタの入力のすべてがここを通る
+      syncFormulaPreviewActions({ isModified: isModified });
+    }
+
+    // Step 3 の自動修正が採用された直後の「元の式に戻す」用スナップショット（Step 2 時点の状態）
+    let autoFixRevertSnapshot = null;
+
+    function clearAutoFixBanner() {
+      autoFixRevertSnapshot = null;
+      if (formulaAutoFixBanner) formulaAutoFixBanner.style.display = "none";
+      if (formulaAutoFixText) formulaAutoFixText.textContent = "";
+    }
+
+    /**
+     * 適用中のフィルタ・並び順・上限と、式内の日付指定の注記を表示する
+     * @param {object} data - appliedFilters / sort / sortLabel / dateFilterSkipped を持つ件数確認の結果
+     */
+    function renderFormulaFilterInfo(data) {
+      if (formulaAppliedFilters) {
+        const filters = Array.isArray(data.appliedFilters)
+          ? data.appliedFilters.slice()
+          : [];
+        const sortLabel =
+          data.sortLabel ||
+          (data.sort === "pub_date" ? "出版日 新しい順" : "関連度順（Best Match）");
+        filters.push(`並び順: ${sortLabel}`);
+        filters.push(
+          `上限: ${window.getAppLimits().maxSearchResults.toLocaleString()}件`,
+        );
+        formulaAppliedFilters.textContent = filters.join(" / ");
+      }
+      if (formulaManualDateNote) {
+        formulaManualDateNote.style.display = data.dateFilterSkipped
+          ? "flex"
+          : "none";
+      }
+    }
+
+    // --- 検索式ワークベンチの表示更新 ---
+    function applyFormulaWorkbenchState(data, isPreview, opts) {
+      if (!data) return;
+      isFormulaCountLoading = false;
+      const o = opts || {};
+      if (formulaSection) revealSection(formulaSection);
+      if (searchFormulaInput && data.coreFormula !== undefined) {
+        searchFormulaInput.value = data.coreFormula || "";
+      }
+
+      const effectiveCoreFormula =
+        data.coreFormula !== undefined
+          ? data.coreFormula
+          : searchFormulaInput
+            ? searchFormulaInput.value
+            : "";
+      const conditionSignature =
+        o.conditionSignature ||
+        window.buildFormulaConditionSignature(
+          effectiveCoreFormula,
+          collectSearchParams({ includeDelta: true }),
+        );
+      appState.currentFormulaPreview = Object.assign({}, data, {
+        conditionSignature: conditionSignature,
+        isHistorical: Boolean(o.isHistorical),
+        countFailed: false,
+      });
+      closeFoldedChatFormulaPanelIfReplaced();
+
+      const total = typeof data.totalCount === "number" ? data.totalCount : 0;
+      const searchLimit = window.getAppLimits().maxSearchResults;
+      const explicitOmitted =
+        typeof data.omittedCount === "number" ? data.omittedCount : undefined;
+      const sortLabel =
+        data.sortLabel ||
+        (data.sort === "pub_date" ? "出版日 新しい順" : "関連度順（Best Match）");
+
+      if (formulaPreviewSummary) {
+        formulaPreviewSummary.style.display = "block";
+      }
+      if (formulaTotalCountBadge) {
+        const isOver =
+          typeof explicitOmitted === "number"
+            ? explicitOmitted > 0
+            : total > searchLimit;
+        formulaTotalCountBadge.textContent = o.isHistorical
+          ? `履歴記録時の総ヒット数: ${total.toLocaleString()}件`
+          : `総ヒット数: ${total.toLocaleString()}件`;
+        formulaTotalCountBadge.classList.toggle("is-zero", total === 0);
+        formulaTotalCountBadge.classList.toggle("is-over-limit", isOver);
+      }
+      renderFormulaFilterInfo(data);
+
+      // 上限超過の常時警告バナー（プレビュー側）
+      const warnMsg = window.formatOmittedWarningText(
+        total,
+        searchLimit,
+        sortLabel,
+        isPreview,
+        explicitOmitted,
+      );
+      if (formulaOmittedBanner && formulaOmittedText) {
+        if (warnMsg) {
+          formulaOmittedText.textContent = warnMsg;
+          formulaOmittedBanner.style.display = "flex";
+        } else {
+          formulaOmittedText.textContent = "";
+          formulaOmittedBanner.style.display = "none";
+        }
+      }
+
+      // PubMed 警告・エラー一覧
+      const warningItems = [];
+      if (Array.isArray(data.phrasesNotFound) && data.phrasesNotFound.length > 0) {
+        warningItems.push(
+          `見つからない語句（PhraseNotFound）: ${data.phrasesNotFound.join(" / ")}`,
+        );
+      }
+      if (Array.isArray(data.fieldsNotFound) && data.fieldsNotFound.length > 0) {
+        warningItems.push(
+          `不正または未対応のフィールドタグ（FieldNotFound）: ${data.fieldsNotFound.join(" / ")}`,
+        );
+      }
+      if (Array.isArray(data.warnings) && data.warnings.length > 0) {
+        data.warnings.forEach(function (w) {
+          warningItems.push(String(w));
+        });
+      }
+      if (formulaPubmedWarnings && formulaPubmedWarningsList) {
+        if (warningItems.length > 0) {
+          formulaPubmedWarningsList.innerHTML = warningItems
+            .map(function (item) {
+              return `<li>${window.escapeHtml(item)}</li>`;
+            })
+            .join("");
+          formulaPubmedWarnings.style.display = "block";
+        } else {
+          formulaPubmedWarningsList.innerHTML = "";
+          formulaPubmedWarnings.style.display = "none";
+        }
+      }
+
+      // 自動修正採用時のスナップショットがある場合のみバナーを表示、それ以外の更新ではクリア
+      if (o.autoFixRevertSnapshot && data.autoFixed && data.autoFixed.applied) {
+        autoFixRevertSnapshot = o.autoFixRevertSnapshot;
+        if (formulaAutoFixBanner && formulaAutoFixText) {
+          formulaAutoFixText.textContent = window.formatAutoFixBannerText(
+            data.autoFixed,
+          );
+          formulaAutoFixBanner.style.display = "flex";
+        }
+      } else {
+        clearAutoFixBanner();
+      }
+      syncFormulaStaleState();
+    }
+    window.applyFormulaWorkbenchState = applyFormulaWorkbenchState; // html_js_search_results / html_js_search_pipeline / html_js_search_history からも呼ぶ
+
+    // 機械フィルタ・取得オプションの変更時に「確認済みの件数が古くなった」ことを即時表示する
+    [
+      keywordYearPresetSelect,
+      keywordTypeSelect,
+      keywordFreeSelect,
+      searchSortSelect,
+    ].forEach(function (el) {
+      if (el) el.addEventListener("change", syncFormulaStaleState);
+    });
+    if (keywordYearInput) {
+      keywordYearInput.addEventListener("input", syncFormulaStaleState);
+    }
+
+    // --- 検索式ワークベンチ操作（2段階生成プレビュー・条件付きStep 3自動修正・件数再確認・AI調整・実行） ---
+    let isFormulaWorkbenchBusy = false;
+
+    function setFormulaWorkbenchBusy(busy) {
+      isFormulaWorkbenchBusy = Boolean(busy);
+      [
+        previewFormulaButton,
+        openFormulaEditorButton,
+        recountFormulaButton,
+        countFormulaButton,
+        narrowFormulaButton,
+        broadenFormulaButton,
+        customRefineFormulaButton,
+        executeFormulaButton,
+        omittedBannerNarrowButton,
+        resultsOmittedNarrowButton,
+        revertAutoFixButton,
+        submitChatFormulaButton,
+        readClipboardFormulaButton,
+      ].forEach(function (btn) {
+        if (btn) btn.disabled = isFormulaWorkbenchBusy;
+      });
+    }
+
+    /**
+     * 検索式ワークベンチに「件数確認中」の途中状態を表示する
+     * Step 1 で検索式が生成できた直後や件数の再確認時に、
+     * 式を画面へ残したまま件数取得の進捗を明示するために使う。
+     * @param {object} [partialData] - Step 1 等で既に確定している式・フィルタ情報
+     */
+    function showFormulaCountLoading(partialData) {
+      isFormulaCountLoading = true;
+      const data = partialData || null;
+      if (formulaSection) revealSection(formulaSection);
+      if (data) {
+        if (searchFormulaInput && data.coreFormula !== undefined) {
+          searchFormulaInput.value = data.coreFormula || "";
+        }
+        renderFormulaFilterInfo(data);
+      }
+      if (formulaPreviewSummary) {
+        formulaPreviewSummary.style.display = "block";
+        formulaPreviewSummary.classList.remove("is-stale");
+      }
+      if (formulaTotalCountBadge) {
+        formulaTotalCountBadge.classList.remove("is-zero", "is-over-limit");
+        formulaTotalCountBadge.innerHTML =
+          '<i class="fas fa-spinner fa-spin" aria-hidden="true"></i> 総ヒット数: PubMed で確認中...';
+      }
+      if (formulaStaleNotice) formulaStaleNotice.style.display = "none";
+      clearAutoFixBanner();
+      if (formulaOmittedBanner) formulaOmittedBanner.style.display = "none";
+      if (formulaPubmedWarnings) formulaPubmedWarnings.style.display = "none";
+      syncFormulaPreviewActions({ isLoading: true });
+    }
+
+    /**
+     * 件数確認だけが失敗したときに、生成済み・取り込み済みの検索式を消さずに再確認導線を表示する
+     * @param {object} [partialData] - 確定している中核検索式・フィルタ情報
+     */
+    function showFormulaCountFailed(partialData) {
+      isFormulaCountLoading = false;
+      const data = partialData || null;
+      if (data && data.coreFormula) {
+        if (formulaSection) revealSection(formulaSection);
+        if (searchFormulaInput) {
+          searchFormulaInput.value = data.coreFormula;
+        }
+      }
+      // サーバーが合成まで済ませていれば、適用したフィルタも表示に残す
+      if (data && Array.isArray(data.appliedFilters)) {
+        renderFormulaFilterInfo(data);
+      }
+      // 検索式の生成・調整には成功したが件数確認だけ失敗した場合も、
+      // 実際に応答した searchModel / searchEffort の組を currentFormulaPreview へ保持する
+      const prevPreview = appState.currentFormulaPreview || null;
+      if (data && (data.coreFormula || data.searchModel)) {
+        appState.currentFormulaPreview = Object.assign(
+          {},
+          data,
+          window.resolveFormulaModelMeta(data, prevPreview),
+          { countFailed: true, isHistorical: false },
+        );
+      } else if (prevPreview) {
+        // サーバーが式を返さずに失敗した場合（API キー未設定など）も、表示中の件数が
+        // 取得失敗であることを共有状態に残す（syncFormulaStaleState が案内を消さないように）
+        appState.currentFormulaPreview = Object.assign({}, prevPreview, {
+          countFailed: true,
+        });
+      }
+      closeFoldedChatFormulaPanelIfReplaced();
+      if (formulaPreviewSummary) {
+        formulaPreviewSummary.style.display = "block";
+        formulaPreviewSummary.classList.add("is-stale");
+      }
+      if (formulaTotalCountBadge) {
+        formulaTotalCountBadge.classList.remove("is-over-limit");
+        formulaTotalCountBadge.classList.add("is-zero");
+        formulaTotalCountBadge.textContent = "総ヒット数: 取得失敗（再確認してください）";
+      }
+      if (formulaStaleNotice && formulaStaleNoticeText) {
+        formulaStaleNoticeText.textContent =
+          "中核検索式は保持されています。PubMed のヒット件数を再確認してください。";
+        formulaStaleNotice.style.display = "flex";
+      }
+      syncFormulaPreviewActions({ countFailed: true });
+    }
+
+    /**
+     * 中核検索式＋UIフィルタで PubMed のヒット件数と解釈を確認する共通処理
+     * （件数の再確認・2 段階プレビューの Step 2・外部入力の取り込みで共用）
+     * enableAutoFix: true（2 段階プレビュー経路のみ）かつ警告または 0 件の場合は、
+     * 同じ排他ジョブを貫通させて条件付き Step 3（autoFixPubMedFormula）を 1 回だけ実行する。
+     * @param {string} coreFormula
+     * @param {object} searchParams
+     * @param {object} [opts]
+     * @param {object} [opts.job] - 2 段階プレビューの親ジョブ（渡すと完了・失敗時にこの関数が finish する）
+     * @param {boolean} [opts.enableAutoFix] - true のとき警告・0件を検知したら 1 回だけ自動修正を試行
+     * @param {string} [opts.requestedSearchModel] - Step 1 開始時に固定した検索モデル
+     * @param {string} [opts.requestedSearchEffort] - Step 1 開始時に固定した reasoning effort
+     * @param {boolean} [opts.isExternal] - 外部入力の取り込みか（完了の通知文を変える）
+     * @param {function(): void} [opts.onStart] - 送信が確定し、画面を確認中に切り替えた後の処理
+     * @param {function(): void} [opts.onCountSuccess] - 件数を画面に反映した後の処理
+     */
+    function runCountFormulaRequest(coreFormula, searchParams, opts) {
+      const o = opts || {};
+      const step1Data = o.step1Data || null;
+      const parentJob = o.job || null;
+      // Step 1（生成）で表示済みの切り替え通知。Step 3（自動修正）が同じ内容なら 2 回目は出さない
+      const shownFallbackNotice = step1Data
+        ? step1Data.modelFallbackNotice || ""
+        : "";
+      const enableAutoFix = Boolean(o.enableAutoFix);
+      const finishParentJob = function () {
+        if (parentJob) parentJob.finish({ type: "silent" });
+      };
+      // 件数の再確認（step1Data なし）でも、直前の生成・調整で記録されていた
+      // searchModel / searchEffort を消さずに引き継ぐ（モデル名と effort は必ず組で扱う）
+      const inheritedModelMeta = window.resolveFormulaModelMeta(
+        step1Data || appState.currentFormulaPreview,
+      );
+
+      const notifyCountPreviewComplete = function (displayData, extraNote) {
+        const total =
+          typeof displayData.totalCount === "number"
+            ? displayData.totalCount
+            : 0;
+        const isOver = total > window.getAppLimits().maxSearchResults;
+        let baseStatus = `件数確認が完了しました（総ヒット数: ${total.toLocaleString()}件）。`;
+        let toastTitle = "件数確認完了";
+        if (o.isExternal) {
+          baseStatus = `検索式を取り込みました（総ヒット数: ${total.toLocaleString()}件）。`;
+          toastTitle = "検索式を取り込みました";
+        } else if (step1Data) {
+          baseStatus = `検索式を生成しました（総ヒット数: ${total.toLocaleString()}件）。`;
+          toastTitle = "件数プレビュー完了";
+        }
+        let baseToast = `総ヒット数は ${total.toLocaleString()} 件です。`;
+        // 検索ページを見ていれば実行ボタンが目の前にあるので、次の操作は別ページにいるときだけ案内する
+        if (step1Data && !window.isPageActive("pubmed-search")) {
+          // 確認中にフォームが変わると実行ボタンは汎用ラベルに戻るので、画面に出ているラベルをそのまま使う
+          const executeLabelEl = document.getElementById(
+            "executeFormulaButtonLabel",
+          );
+          baseToast += `内容を確認して「${executeLabelEl ? executeLabelEl.textContent : "この検索式で論文を取得"}」を押してください。`;
+        }
+        const suffix = extraNote ? ` ${extraNote}` : "";
+        const type = isOver || extraNote ? "warning" : "success";
+        window.updateStatus(baseStatus + suffix, type);
+        window.showToast(type, toastTitle, baseToast + suffix, 5000, {
+          place: "formula",
+        });
+      };
+
+      window.callServer(
+        "countPubMedFormula",
+        // searchModel は、外部入力の式（取り込み後に手で直したものも含む）をサーバーが検証するために送る
+        Object.assign({}, searchParams, {
+          coreFormula: coreFormula,
+          searchModel: inheritedModelMeta.searchModel,
+        }),
+        {
+          operation: o.operation || "ヒット件数確認",
+          lockKey: "formulaWorkbench",
+          exclusive: !parentJob,
+          job: parentJob || undefined,
+          status:
+            o.status || "PubMed でヒット件数を確認中...",
+          onStart: function () {
+            setFormulaWorkbenchBusy(true);
+            showFormulaCountLoading(step1Data);
+            if (typeof o.onStart === "function") o.onStart();
+          },
+          onSuccess: function (response) {
+            const rawData = response.data || {};
+            const mergedData = Object.assign(
+              {},
+              rawData,
+              window.resolveFormulaModelMeta(rawData, inheritedModelMeta),
+            );
+            const step2Sig = window.buildFormulaConditionSignature(
+              mergedData.coreFormula || coreFormula,
+              searchParams,
+            );
+            // Step 3 を実行する場合も先に Step 2 の式・件数・警告を画面へ反映する
+            // （自動修正が失敗・不採用でもそのまま残り、「元の式に戻す」の基準にもなる）
+            applyFormulaWorkbenchState(mergedData, true, {
+              conditionSignature: step2Sig,
+            });
+            if (typeof o.onCountSuccess === "function") o.onCountSuccess();
+
+            if (enableAutoFix && window.shouldTriggerFormulaAutoFix(mergedData)) {
+              const problemCount =
+                window.countPubMedProblemWarningsClient(mergedData);
+              const triggerNotice =
+                problemCount > 0
+                  ? "PubMed の警告を検出したため、検索式を自動修正して件数を再確認中..."
+                  : "ヒットが 0 件だったため、検索式を自動修正して件数を再確認中...";
+              const step2Snapshot = {
+                data: Object.assign({}, mergedData),
+                conditionSignature: step2Sig,
+              };
+              const fixModelMeta = window.resolveFormulaModelMeta(
+                {
+                  searchModel: o.requestedSearchModel,
+                  searchEffort: o.requestedSearchEffort,
+                },
+                inheritedModelMeta,
+              );
+              // 親ジョブ配下の callServer が false を返すのは同期例外のときだけで、
+              // そのときは onError が後始末と完了通知を済ませている。戻り値で分岐すると通知が二重になるため、
+              // 送信の成否にかかわらずここで抜ける
+              window.callServer(
+                "autoFixPubMedFormula",
+                Object.assign({}, searchParams, {
+                  currentCoreFormula: mergedData.coreFormula || coreFormula,
+                  totalCount:
+                    typeof mergedData.totalCount === "number"
+                      ? mergedData.totalCount
+                      : 0,
+                  queryTranslation: mergedData.queryTranslation || "",
+                  phrasesNotFound: mergedData.phrasesNotFound || [],
+                  fieldsNotFound: mergedData.fieldsNotFound || [],
+                  quotedPhrasesNotFound: mergedData.quotedPhrasesNotFound || [],
+                  phrasesIgnored: mergedData.phrasesIgnored || [],
+                  appliedFilters: mergedData.appliedFilters || [],
+                  searchModel: fixModelMeta.searchModel,
+                  searchEffort: fixModelMeta.searchEffort,
+                  autoFixAttempted: false,
+                }),
+                {
+                  operation: "検索式の自動修正",
+                  job: parentJob || undefined,
+                  quiet: true,
+                  // Step 1/2・Step 2/2 の後に条件付きで走る追加工程なので「3/3」とは書かない
+                  status: "Step 3（自動修正）: " + triggerNotice,
+                  onSuccess: function (fixResponse) {
+                    finishParentJob();
+                    setFormulaWorkbenchBusy(false);
+                    const fixData = (fixResponse && fixResponse.data) || {};
+                    notifyModelFallbackIfNeeded(fixData, shownFallbackNotice);
+                    if (fixData.autoFixed && fixData.autoFixed.applied) {
+                      const appliedData = Object.assign(
+                        {},
+                        fixData,
+                        window.resolveFormulaModelMeta(
+                          fixData,
+                          inheritedModelMeta,
+                        ),
+                      );
+                      applyFormulaWorkbenchState(appliedData, true, {
+                        conditionSignature:
+                          window.buildFormulaConditionSignature(
+                            appliedData.coreFormula || "",
+                            searchParams,
+                          ),
+                        autoFixRevertSnapshot: step2Snapshot,
+                      });
+                      const afterTotal =
+                        typeof appliedData.totalCount === "number"
+                          ? appliedData.totalCount
+                          : 0;
+                      const isOver =
+                        afterTotal > window.getAppLimits().maxSearchResults;
+                      const summaryText = window.formatAutoFixBannerText(
+                        appliedData.autoFixed,
+                      );
+                      window.updateStatus(
+                        `検索式を自動修正しました（総ヒット数: ${afterTotal.toLocaleString()}件）。`,
+                        isOver ? "warning" : "success",
+                      );
+                      window.showToast(
+                        isOver ? "warning" : "success",
+                        "検索式を自動修正しました",
+                        `${summaryText} 総ヒット数は ${afterTotal.toLocaleString()} 件です。`,
+                        5000,
+                        { place: "formula" },
+                      );
+                    } else {
+                      notifyCountPreviewComplete(
+                        mergedData,
+                        window.formatAutoFixRejectNote(fixData.autoFixed),
+                      );
+                    }
+                  },
+                  onError: function (_fixMsg, fixResponse) {
+                    finishParentJob();
+                    setFormulaWorkbenchBusy(false);
+                    notifyModelFallbackOnError(
+                      fixResponse,
+                      shownFallbackNotice,
+                    );
+                    notifyCountPreviewComplete(
+                      mergedData,
+                      "自動修正に失敗したため、元の検索式を維持しています。",
+                    );
+                  },
+                },
+              );
+              return;
+            }
+
+            finishParentJob();
+            setFormulaWorkbenchBusy(false);
+            notifyCountPreviewComplete(mergedData, "");
+          },
+          onError: function (_message, response) {
+            finishParentJob();
+            setFormulaWorkbenchBusy(false);
+            // サーバーが合成まで済ませて返した式とフィルタを、Step 1 の情報に重ねて countFailed の状態にする
+            // （searchModel / searchEffort は、どちらにも無ければ直前の値を引き継ぐ）
+            showFormulaCountFailed(
+              Object.assign({}, step1Data, response && response.data),
+            );
+          },
+        },
+      );
+    }
+
+    function requestFormulaCount() {
+      if (isFormulaWorkbenchBusy) return;
+      const coreFormula = searchFormulaInput
+        ? searchFormulaInput.value.trim()
+        : "";
+      if (!coreFormula) {
+        window.showToast(
+          "error",
+          "入力エラー",
+          "中核検索式が空です。先に検索式を生成するか入力してください。",
+        );
+        window.openFormulaEditor();
+        return;
+      }
+      const searchParams = collectSearchParams({ includeDelta: true });
+      runCountFormulaRequest(coreFormula, searchParams);
+    }
+    window.requestFormulaCount = requestFormulaCount; // html_js_search_history からも呼ぶ
+
+    /**
+     * Gemini モデルの自動フォールバックが起きたときに画面右下へ案内トーストを表示する
+     * （設定画面のモデル選択は変えない）
+     * @param {object} [data] - サーバー応答の data オブジェクト
+     * @param {string} [shownNotice] - 同じ操作の中で表示済みの通知文（同じ内容なら出さない）
+     */
+    function notifyModelFallbackIfNeeded(data, shownNotice) {
+      const notice = window.resolveModelFallbackNotice(data, shownNotice);
+      if (!notice) return;
+      // 複数モデルの理由が並ぶことがあるので、既定の 5 秒より長く出す
+      window.showToast("info", "モデルの自動切り替え", notice, 8000);
+    }
+
+    /**
+     * onError から呼ぶ版。サーバーが失敗を返した応答（success: false）のときだけ案内する。
+     * callServer は onSuccess 内の例外でも成功応答のまま onError を呼ぶため、
+     * そのときは onSuccess 側で案内済みであり、二重に出さない。
+     * @param {object} [response] - onError の第 2 引数
+     * @param {string} [shownNotice] - 同じ操作の中で表示済みの通知文
+     */
+    function notifyModelFallbackOnError(response, shownNotice) {
+      if (!response || response.success !== false) return;
+      notifyModelFallbackIfNeeded(response.data, shownNotice);
+    }
+
+    function requestFormulaRefine(direction, customInstruction) {
+      if (isFormulaWorkbenchBusy) return;
+      const currentCoreFormula = searchFormulaInput
+        ? searchFormulaInput.value.trim()
+        : "";
+      if (!currentCoreFormula) {
+        window.showToast(
+          "error",
+          "入力エラー",
+          "調整対象の中核検索式がありません。先に検索式を生成するか入力してください。",
+        );
+        window.openFormulaEditor();
+        return;
+      }
+      const searchParams = collectSearchParams({ includeDelta: true });
+      const currentTotal =
+        appState.currentFormulaPreview &&
+        typeof appState.currentFormulaPreview.totalCount === "number"
+          ? appState.currentFormulaPreview.totalCount
+          : null;
+      const actionLabel =
+        direction === "narrow"
+          ? "検索式を絞る"
+          : direction === "broaden"
+            ? "検索式を広げる"
+            : "検索式のカスタム調整";
+
+      window.callServer(
+        "refinePubMedFormula",
+        Object.assign({}, searchParams, {
+          currentCoreFormula: currentCoreFormula,
+          totalCount: currentTotal,
+          direction: direction,
+          customInstruction: customInstruction || "",
+          searchModel: searchFormulaModelSelect
+            ? searchFormulaModelSelect.value
+            : "",
+          searchEffort: searchFormulaEffortSelect
+            ? searchFormulaEffortSelect.value
+            : "",
+        }),
+        {
+          operation: actionLabel,
+          lockKey: "formulaWorkbench",
+          exclusive: true,
+          status: "Gemini で検索式を調整し、PubMed 件数を確認中...",
+          onStart: function () {
+            setFormulaWorkbenchBusy(true);
+          },
+          onSuccess: function (response) {
+            setFormulaWorkbenchBusy(false);
+            const data = response.data || {};
+            // 画面反映で例外が起きても案内が欠けないよう、最初に 1 回だけ出す
+            notifyModelFallbackIfNeeded(data);
+            applyFormulaWorkbenchState(data, true, {
+              conditionSignature: window.buildFormulaConditionSignature(
+                data.coreFormula || "",
+                searchParams,
+              ),
+            });
+            if (direction === "custom" && formulaRefineInstructionInput) {
+              formulaRefineInstructionInput.value = "";
+            }
+            const total = typeof data.totalCount === "number" ? data.totalCount : 0;
+            const refineResultType =
+              total > window.getAppLimits().maxSearchResults
+                ? "warning"
+                : "success";
+            window.updateStatus(
+              `検索式を調整しました（総ヒット数: ${total.toLocaleString()}件）。`,
+              refineResultType,
+            );
+            window.showToast(
+              refineResultType,
+              "検索式を調整しました",
+              `調整後の総ヒット数は ${total.toLocaleString()} 件です。`,
+              5000,
+              { place: "formula" },
+            );
+          },
+          onError: function (_message, response) {
+            setFormulaWorkbenchBusy(false);
+            // 調整式の生成だけ成功して件数確認で失敗した場合も、調整後の式を消さずに残す
+            if (response && response.data && response.data.coreFormula) {
+              showFormulaCountFailed(response.data);
+            }
+            notifyModelFallbackOnError(response);
+          },
+        },
+      );
+    }
+
+    function runPreviewFormula() {
+      if (isFormulaWorkbenchBusy) return;
+      const searchParams = collectSearchParams();
+      if (!searchParams.keyword) {
+        window.showToast(
+          "error",
+          "入力エラー",
+          "主要キーワードを入力してください。",
+        );
+        if (keywordMainInput) keywordMainInput.focus();
+        return;
+      }
+      // Step 1 → Step 2（条件付き Step 3）のあいだ排他ロックが途切れないよう、1 つのジョブで貫通させる
+      const requestedSearchModel = searchFormulaModelSelect
+        ? searchFormulaModelSelect.value
+        : "";
+      const requestedSearchEffort = searchFormulaEffortSelect
+        ? searchFormulaEffortSelect.value
+        : "";
+      const job = window.beginExclusiveJob({
+        key: "formulaWorkbench",
+        label: "検索式の作成・件数確認",
+        status: "Step 1/2: Gemini で中核検索式を生成中...",
+      });
+      if (!job) return;
+      // キーワードからの新規生成時は新着差分チップを消して通常検索に戻す
+      setSearchDeltaState(null, { skipStaleSync: true });
+      setFormulaWorkbenchBusy(true);
+      // Step 1: まず Gemini で中核検索式だけを生成して即座に画面へ表示する
+      window.callServer(
+        "generatePubMedFormulaOnly",
+        Object.assign({}, searchParams, {
+          searchModel: requestedSearchModel,
+          searchEffort: requestedSearchEffort,
+        }),
+        {
+          operation: "中核検索式の生成",
+          job: job,
+          status: "Step 1/2: Gemini で中核検索式を生成中...",
+          onSuccess: function (response) {
+            const step1Data = response.data || {};
+            notifyModelFallbackIfNeeded(step1Data);
+            const coreFormula = step1Data.coreFormula || "";
+            if (!coreFormula) {
+              job.finish({ type: "silent" });
+              setFormulaWorkbenchBusy(false);
+              window.updateStatus(
+                "中核検索式の生成結果が空でした。",
+                "error",
+              );
+              window.showToast(
+                "error",
+                "検索式生成エラー",
+                "中核検索式の生成結果が空でした。キーワードを見直して再試行してください。",
+              );
+              return;
+            }
+            showFormulaCountLoading(step1Data);
+            // 別ページへ移動していたら強制スクロールしない（戻ったときに式が表示されている）
+            if (formulaSection && window.isPageActive("pubmed-search")) {
+              formulaSection.scrollIntoView({
+                behavior: "smooth",
+                block: "start",
+              });
+            }
+            // Step 2: 続けて PubMed のヒット件数と解釈を確認する（警告・0件なら条件付き Step 3 で 1 回だけ自動修正）
+            runCountFormulaRequest(coreFormula, searchParams, {
+              operation: "ヒット件数確認",
+              status:
+                "Step 2/2: 検索式を生成しました。PubMed でヒット件数を確認中...",
+              step1Data: step1Data,
+              job: job,
+              enableAutoFix: true,
+              requestedSearchModel: requestedSearchModel,
+              requestedSearchEffort: requestedSearchEffort,
+            });
+          },
+          onError: function (_message, response) {
+            job.finish({ type: "silent" });
+            setFormulaWorkbenchBusy(false);
+            notifyModelFallbackOnError(response);
+          },
+        },
+      );
+    }
+
+    // ============================================================
+    // チャット AI の回答・自作の検索式の取り込みパネル
+    // ============================================================
+
+    // 「このまま確認」を待っている検索式（待っていなければ ""）
+    let formulaAwaitingConfirm = "";
+    // 直前の paste が、空の入力欄か全文選択への貼り付けだったか（直後の input が読んで消す）
+    let isWholePastePending = false;
+    // 「修正用の指示文をコピー」を押したときに効いていた新着差分（今の検索式の修正なので、取り込むときも残す）
+    let refineDeltaState = null;
+    // 使えないブラウザでは「クリップボードから貼り付け」を出さず、手動の入力欄を開いたままにする
+    const canReadClipboard = Boolean(
+      navigator.clipboard && typeof navigator.clipboard.readText === "function",
+    );
+
+    /**
+     * 手動で貼り付ける入力欄と「件数を確認」の表示を切り替える
+     * @param {boolean} isOpen
+     */
+    function setChatFormulaManualOpen(isOpen) {
+      const shows = isOpen || !canReadClipboard;
+      if (chatFormulaManual) {
+        chatFormulaManual.style.display = shows ? "block" : "none";
+      }
+      if (toggleChatFormulaManualButton) {
+        toggleChatFormulaManualButton.setAttribute("aria-expanded", String(shows));
+      }
+    }
+
+    /**
+     * 貼り付けの手順を最初の状態に戻す（パネルを開くボタンから呼ぶ）
+     * 入力途中の内容があれば、案内も入力欄もそのまま見せる。
+     */
+    function resetChatFormulaEntry() {
+      const hasInput = Boolean(chatFormulaInput.value.trim());
+      if (!hasInput) setChatFormulaStatus("", "");
+      setChatFormulaManualOpen(hasInput);
+    }
+
+    /**
+     * 貼り付けボタンの下の案内と、実行ボタンのラベルを更新する
+     * @param {""|"info"|"confirm"|"error"} kind
+     * @param {string} message - 空なら案内を消す
+     * @param {string} [formulaToConfirm] - 「このまま確認」で取り込む検索式
+     */
+    function setChatFormulaStatus(kind, message, formulaToConfirm) {
+      formulaAwaitingConfirm = formulaToConfirm || "";
+      if (chatFormulaStatus) {
+        chatFormulaStatus.classList.toggle("is-confirm", kind === "confirm");
+        chatFormulaStatus.classList.toggle("is-error", kind === "error");
+        chatFormulaStatus.textContent = message;
+      }
+      if (submitChatFormulaButtonLabel) {
+        submitChatFormulaButtonLabel.textContent = formulaAwaitingConfirm
+          ? "このまま確認"
+          : "件数を確認";
+      }
+      if (submitChatFormulaButton) {
+        submitChatFormulaButton.classList.toggle(
+          "is-attention",
+          Boolean(formulaAwaitingConfirm),
+        );
+      }
+    }
+
+    /**
+     * 指示文を作り、作れないときは理由をパネルに出す（作れたら案内を消す）
+     * @returns {string} 指示文。作れなければ ""
+     */
+    function prepareChatPrompt() {
+      const prompt = buildCurrentChatPrompt();
+      let notice = "";
+      if (!prompt) {
+        notice = window.getExternalFormulaConfig().promptPrefix
+          ? "キーワードを入力すると指示文をコピーできます。検索式をお持ちなら、そのまま貼り付けてください（キーワード欄にメモを入れておくと、検索履歴とデータベースの検索ワードに残ります）。"
+          : "指示文を読み込めませんでした。ページを再読み込みしてください。検索式の貼り付けは、このまま使えます。";
+      }
+      if (chatPromptNotice) chatPromptNotice.textContent = notice;
+      return prompt;
+    }
+
+    /**
+     * 指示文をコピーする。サーバーや通信を待つとブラウザがコピーを拒否するので、クリックの処理の中で直接呼ぶ
+     * @param {string} prompt - prepareChatPrompt の戻り値（"" なら何もしない）
+     */
+    function copyChatPrompt(prompt) {
+      if (!prompt) return;
+      window.copyTextToClipboard(prompt, {
+        label: "指示文",
+        successMessage:
+          "指示文をコピーしました。チャット AI に貼り付けてください。",
+        failureMessage:
+          "自動でコピーできませんでした。パネル内に表示された指示文を手動でコピーしてください。",
+        onFailure: function () {
+          if (!chatPromptDetails || !chatPromptText) return;
+          chatPromptDetails.open = true;
+          syncChatPromptView();
+          chatPromptText.focus();
+          chatPromptText.select();
+        },
+      });
+    }
+
+    /** パネルを開き、見える位置までスクロールする */
+    function openChatFormulaPanel() {
+      setChatFormulaPanelState("open");
+      if (chatFormulaSection) {
+        chatFormulaSection.scrollIntoView({
+          behavior: "smooth",
+          block: "nearest",
+        });
+      }
+    }
+
+    /**
+     * 取り出した検索式をワークベンチへ渡し、件数確認まで進める（論文の取得は始めない）
+     * 自動修正は Gemini API を使うので、この経路では動かさない。
+     * @param {string} formula
+     */
+    function importChatFormula(formula) {
+      if (isFormulaWorkbenchBusy || window.isExclusiveJobRunning()) {
+        const label = formulaAwaitingConfirm ? "このまま確認" : "件数を確認";
+        setChatFormulaManualOpen(true);
+        setChatFormulaStatus(
+          "info",
+          `ほかの処理を実行中です。終わってから「${label}」を押してください。`,
+          formulaAwaitingConfirm,
+        );
+        return;
+      }
+      // 新しい検索式の取り込みでは新着差分を解除する。今の検索式の修正なら、指示文に書いた条件と
+      // そろうように残す（途中で履歴から別の新着差分に変えていたら、修正の続きではないので解除する）
+      const keepsDelta =
+        searchDeltaState !== null && searchDeltaState === refineDeltaState;
+      const searchParams = collectSearchParams({ includeDelta: keepsDelta });
+      const inputAtStart = chatFormulaInput.value;
+      runCountFormulaRequest(formula, searchParams, {
+        operation: "ヒット件数確認",
+        status: "検索式を取り込みました。PubMed でヒット件数を確認中...",
+        step1Data: {
+          coreFormula: formula,
+          searchModel: window.getExternalFormulaConfig().modelLabel,
+          searchEffort: "",
+          sort: searchParams.sort,
+        },
+        isExternal: true,
+        onStart: function () {
+          setChatFormulaStatus("", "");
+          if (!keepsDelta) setSearchDeltaState(null, { skipStaleSync: true });
+          if (formulaSection && window.isPageActive("pubmed-search")) {
+            formulaSection.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        },
+        onCountSuccess: function () {
+          // 確認中に別の内容へ書き換えた場合は、その内容を残す
+          if (chatFormulaInput.value !== inputAtStart) return;
+          // 残しておくと、次に開いたときの貼り付けが「途中への貼り付け」になり自動で進まない
+          // （確認中にパネルを閉じた場合も同じなので、畳むかどうかの判定より先に空にする）
+          chatFormulaInput.value = "";
+          // 確認中にパネルを閉じた場合は、閉じたままにする
+          if (chatFormulaPanelState !== "open") return;
+          const hadFocus = chatFormulaSection.contains(document.activeElement);
+          setChatFormulaPanelState("folded");
+          if (hadFocus && reopenChatFormulaButton) {
+            reopenChatFormulaButton.focus({ preventScroll: true });
+          }
+        },
+      });
+    }
+
+    /**
+     * 入力欄の内容から検索式を取り出し、使えれば取り込む。確かめてほしい点や誤りがあれば止めて理由を出す
+     * （クリップボードから貼り付けたときも、その場で直せるように入力欄を開く）
+     */
+    function submitChatFormulaInput() {
+      const parsed = window.parsePastedFormula(chatFormulaInput.value);
+      if (parsed.status !== "ok") setChatFormulaManualOpen(true);
+      if (parsed.status === "error") {
+        setChatFormulaStatus("error", parsed.message);
+        return;
+      }
+      if (parsed.status === "confirm") {
+        // 説明文やコードブロックが残っていると [dp] などを手で消しにくいので、検索式だけにする
+        chatFormulaInput.value = parsed.formula;
+        setChatFormulaStatus("confirm", parsed.message, parsed.formula);
+        return;
+      }
+      setChatFormulaStatus("", "");
+      importChatFormula(parsed.formula);
+    }
+
+    if (chatFormulaSection && chatFormulaInput) {
+      if (!canReadClipboard) {
+        if (chatFormulaPasteActions) {
+          chatFormulaPasteActions.style.display = "none";
+        }
+        // 青の「クリップボードから貼り付け」が無いので、「件数を確認」を主ボタンにする
+        if (submitChatFormulaButton) {
+          submitChatFormulaButton.classList.replace("btn-outline", "btn-primary");
+        }
+      }
+      setChatFormulaManualOpen(false);
+      if (toggleChatFormulaManualButton) {
+        toggleChatFormulaManualButton.addEventListener("click", function () {
+          const willOpen =
+            toggleChatFormulaManualButton.getAttribute("aria-expanded") !== "true";
+          setChatFormulaManualOpen(willOpen);
+          if (willOpen) chatFormulaInput.focus();
+        });
+      }
+      if (openChatFormulaButton) {
+        openChatFormulaButton.addEventListener("click", function () {
+          refineDeltaState = null;
+          setActiveRefinePrompt("");
+          resetChatFormulaEntry();
+          // 案内を出すとパネルの高さが変わるので、スクロールより先に出す
+          const prompt = prepareChatPrompt();
+          openChatFormulaPanel();
+          copyChatPrompt(prompt);
+        });
+      }
+      if (copyChatRefineButton) {
+        copyChatRefineButton.addEventListener("click", function () {
+          const refinePrompt = getUsableChatRefinePrompt();
+          if (!refinePrompt) return;
+          // 前の貼り付けや「このまま確認」が残っていると、修正後の回答を貼っても自動で進まず、ボタンで前の式を送ってしまう
+          chatFormulaInput.value = "";
+          resetChatFormulaEntry();
+          refineDeltaState = searchDeltaState;
+          setActiveRefinePrompt(refinePrompt);
+          const prompt = prepareChatPrompt();
+          openChatFormulaPanel();
+          copyChatPrompt(prompt);
+        });
+      }
+      if (copyChatPromptButton) {
+        copyChatPromptButton.addEventListener("click", function () {
+          copyChatPrompt(prepareChatPrompt());
+        });
+      }
+      if (reopenChatFormulaButton) {
+        reopenChatFormulaButton.addEventListener("click", function () {
+          // クリップボードにある回答を上書きしないよう、指示文はコピーしない
+          refineDeltaState = null;
+          setActiveRefinePrompt("");
+          chatFormulaInput.value = "";
+          resetChatFormulaEntry();
+          openChatFormulaPanel();
+          const focusTarget =
+            canReadClipboard && readClipboardFormulaButton
+              ? readClipboardFormulaButton
+              : chatFormulaInput;
+          focusTarget.focus({ preventScroll: true });
+        });
+      }
+      if (closeChatFormulaButton) {
+        closeChatFormulaButton.addEventListener("click", function () {
+          setChatFormulaPanelState("closed");
+          if (openChatFormulaButton) {
+            openChatFormulaButton.focus({ preventScroll: true });
+          }
+        });
+      }
+
+      // 判定は input の 1 か所で行う。paste の時点では入力欄がまだ貼り付け前の値なので、印だけを付ける
+      // （paste で処理すると、直後の input が「このまま確認」の表示を消してしまう）
+      chatFormulaInput.addEventListener("paste", function () {
+        const value = chatFormulaInput.value;
+        isWholePastePending =
+          !value.trim() ||
+          (chatFormulaInput.selectionStart === 0 &&
+            chatFormulaInput.selectionEnd === value.length);
+        // 貼り付ける文字が無く input が来なかったときに、次の手入力を貼り付けと取り違えない
+        setTimeout(function () {
+          isWholePastePending = false;
+        }, 0);
+      });
+      chatFormulaInput.addEventListener("input", function () {
+        const isWholePaste = isWholePastePending;
+        isWholePastePending = false;
+        if (isWholePaste) {
+          submitChatFormulaInput();
+        } else {
+          setChatFormulaStatus("", "");
+        }
+      });
+      if (submitChatFormulaButton) {
+        submitChatFormulaButton.addEventListener("click", function () {
+          if (formulaAwaitingConfirm) {
+            importChatFormula(formulaAwaitingConfirm);
+          } else {
+            submitChatFormulaInput();
+          }
+        });
+      }
+
+      if (readClipboardFormulaButton && canReadClipboard) {
+        // 読み取りの許可を待つあいだにパネルを閉じることがあるので、成功・失敗とも開いているときだけ処理する
+        const handleReadFailure = function () {
+          if (chatFormulaPanelState !== "open") return;
+          setChatFormulaManualOpen(true);
+          setChatFormulaStatus(
+            "info",
+            "クリップボードを読み取れませんでした。下の入力欄に直接貼り付けてください。",
+          );
+          chatFormulaInput.focus();
+        };
+        readClipboardFormulaButton.addEventListener("click", function () {
+          navigator.clipboard.readText().then(function (text) {
+            if (chatFormulaPanelState !== "open") return;
+            if (!String(text || "").trim()) {
+              handleReadFailure();
+              return;
+            }
+            // スクリプトで値を入れても input は起きないので、貼り付けと同じ処理を直接呼ぶ
+            chatFormulaInput.value = text;
+            submitChatFormulaInput();
+          }, handleReadFailure);
+        });
+      }
+
+      if (chatPromptDetails) {
+        chatPromptDetails.addEventListener("toggle", syncChatPromptView);
+      }
+      [keywordMainInput, keywordAuthorInput].forEach(function (el) {
+        if (el) el.addEventListener("input", syncChatPromptView);
+      });
+    }
+
+    if (revertAutoFixButton) {
+      revertAutoFixButton.addEventListener("click", function () {
+        if (isFormulaWorkbenchBusy || !autoFixRevertSnapshot) return;
+        const snap = autoFixRevertSnapshot;
+        applyFormulaWorkbenchState(snap.data, true, {
+          conditionSignature: snap.conditionSignature,
+        });
+        window.updateStatus(
+          "自動修正前の検索式と確認結果に戻しました。",
+          "info",
+        );
+        window.showToast(
+          "info",
+          "元の式に戻しました",
+          "自動修正前の検索式・件数・警告一覧に戻しました。",
+        );
+      });
+    }
+
+    if (recountFormulaButton) {
+      recountFormulaButton.addEventListener("click", requestFormulaCount);
+    }
+
+    // --- 中核検索式の編集モーダル（再確認を押したときだけ反映し、ほかの閉じ方では編集を破棄する） ---
+    if (formulaEditorModal && formulaEditorInput && searchFormulaInput) {
+      const closeFormulaEditor = function () {
+        formulaEditorModal.classList.remove("show");
+      };
+      if (openFormulaEditorButton) {
+        openFormulaEditorButton.addEventListener("click", window.openFormulaEditor);
+      }
+      [closeFormulaEditorModalBtn, cancelFormulaEditorButton].forEach(
+        function (btn) {
+          if (btn) btn.addEventListener("click", closeFormulaEditor);
+        },
+      );
+      // 書き換えた後は背景クリックで閉じない（共通の閉じる処理は window の click で動くので、その手前で止める）
+      formulaEditorModal.addEventListener("click", function (event) {
+        if (
+          event.target === formulaEditorModal &&
+          formulaEditorInput.value !== formulaEditorInitialValue
+        ) {
+          event.stopPropagation();
+        }
+      });
+      if (countFormulaButton) {
+        countFormulaButton.addEventListener("click", function () {
+          // ほかの処理に待たされるときは、編集内容を残すためモーダルを閉じない
+          if (window.notifyIfExclusiveJobBusy() || isFormulaWorkbenchBusy) return;
+          const editedFormula = formulaEditorInput.value.trim();
+          if (!editedFormula) {
+            window.showToast(
+              "error",
+              "入力エラー",
+              "中核検索式を入力してください。",
+            );
+            formulaEditorInput.focus();
+            return;
+          }
+          searchFormulaInput.value = editedFormula;
+          closeFormulaEditor();
+          requestFormulaCount();
+        });
+      }
+    }
+    if (narrowFormulaButton) {
+      narrowFormulaButton.addEventListener("click", function () {
+        requestFormulaRefine("narrow");
+      });
+    }
+    if (omittedBannerNarrowButton) {
+      omittedBannerNarrowButton.addEventListener("click", function () {
+        requestFormulaRefine("narrow");
+      });
+    }
+    if (resultsOmittedNarrowButton) {
+      resultsOmittedNarrowButton.addEventListener("click", function () {
+        if (formulaSection) {
+          formulaSection.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        requestFormulaRefine("narrow");
+      });
+    }
+    if (broadenFormulaButton) {
+      broadenFormulaButton.addEventListener("click", function () {
+        requestFormulaRefine("broaden");
+      });
+    }
+    if (customRefineFormulaButton) {
+      customRefineFormulaButton.addEventListener("click", function () {
+        const inst = formulaRefineInstructionInput
+          ? formulaRefineInstructionInput.value.trim()
+          : "";
+        if (!inst) {
+          window.showToast(
+            "info",
+            "入力してください",
+            "調整指示を入力してから押してください。",
+          );
+          if (formulaRefineInstructionInput) formulaRefineInstructionInput.focus();
+          return;
+        }
+        requestFormulaRefine("custom", inst);
+      });
+    }
+    if (formulaRefineInstructionInput) {
+      formulaRefineInstructionInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (customRefineFormulaButton) customRefineFormulaButton.click();
+        }
+      });
+    }
+
+    // --- 検索フォーム送信（「Geminiで作成」クリック・Enter 送信の共通入口） ---
+    if (searchForm) {
+      searchForm.addEventListener("submit", function (event) {
+        event.preventDefault();
+        runPreviewFormula();
+      });
+    }
+
+    // --- 検索式コピーボタン ---
+    if (copyFormulaButton && formulaEditorInput) {
+      copyFormulaButton.addEventListener("click", function () {
+        window.copyTextToClipboard(formulaEditorInput.value, {
+          label: "中核検索式",
+          fallbackInput: formulaEditorInput,
+          feedbackButton: copyFormulaButton,
+        });
+      });
+    }
+
+    // --- 再読み込みで消えた検索条件とパネルの復元（起動時に 1 回だけ） ---
+    // GAS の入れ子 iframe では再読み込みかどうかを判定できないため、このタブで保存した内容があれば戻す
+    const savedDraft = loadSearchFormDraft();
+    if (savedDraft) {
+      applySearchParamsToForm(savedDraft.params);
+      if (savedDraft.isPanelOpen && chatFormulaInput) {
+        // クリップボードにある回答を上書きしないよう、指示文はコピーしない
+        setChatFormulaStatus(
+          "info",
+          "ページが再読み込みされたため、検索条件を元に戻しました。チャット AI の回答をコピー済みなら、" +
+            (canReadClipboard
+              ? "「クリップボードから貼り付け」を押してください。"
+              : "下の入力欄に貼り付けてください。"),
+        );
+        openChatFormulaPanel();
+      }
+    }
+    if (searchForm) {
+      // 選択欄で change だけが起きる環境もあるので、両方で保存する
+      searchForm.addEventListener("input", saveSearchFormDraft);
+      searchForm.addEventListener("change", saveSearchFormDraft);
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

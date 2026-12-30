@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <!--
+      PubMeet - Copyright (C) 2025-2026 Sierra117-KF
+      SPDX-License-Identifier: AGPL-3.0-only
+      https://github.com/Sierra117-KF/pubmeet-public
+    -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PubMed論文管理システム</title>
+    <link
+      rel="stylesheet"
+      href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,300;0,400;0,500;1,300&family=IBM+Plex+Sans:wght@300;400;500;600;700&family=Noto+Sans+JP:wght@300;400;500;700&display=swap"
+      rel="stylesheet"
+    />
+    <!-- CSS はこの順で読み込む（同じ詳細度なら後のファイルが勝つ。responsive を最後に置く） -->
+    <?!= include('html_css_base') ?>
+    <?!= include('html_css_components') ?>
+    <?!= include('html_css_modals') ?>
+    <?!= include('html_css_pages') ?>
+    <?!= include('html_css_database') ?>
+    <?!= include('html_css_search') ?>
+    <?!= include('html_css_responsive') ?>
+  </head>
+  <body>
+    <!-- モバイル用の上部バー -->
+    <header class="mobile-header" id="mobileHeader">
+      <button
+        type="button"
+        class="mobile-header-toggle"
+        id="menuToggle"
+        aria-label="メニューを開く"
+      >
+        <i class="fas fa-bars"></i>
+        <!-- 新しいバージョンがあるときだけ JS が表示する（スマホではサイドメニューのバッジが隠れるため） -->
+        <span class="mobile-update-dot" id="mobileUpdateDot" hidden></span>
+      </button>
+      <span class="mobile-header-title" id="mobilePageTitle"
+        >PubMed論文検索</span
+      >
+    </header>
+
+    <!-- サイドバー外側タップで閉じるためのオーバーレイ -->
+    <div class="sidebar-overlay" id="sidebarOverlay"></div>
+
+    <div class="container">
+      <?!= include('html_sidebar') ?>
+
+      <!-- メインコンテンツ -->
+      <div class="main-content">
+        <!-- ページコンテンツ -->
+        <div class="pages">
+          <?!= include('html_search') ?>
+          <?!= include('html_database') ?>
+          <?!= include('html_settings') ?>
+          <?!= include('html_version') ?>
+        </div>
+      </div>
+    </div>
+
+    <!-- 初期表示用データ（doGet が JSON を入れる。印刷スクリプトレットにより HTML エスケープされる） -->
+    <div id="initial-state" data-state="<?= initialStateJson ?>" hidden></div>
+
+    <?!= include('html_modals') ?>
+    <script>
+      // 画面スクリプト自体の構文エラー・実行時エラーを記録する（html_js_lib_* より前に置く）。
+      // html_js_main の起動処理が lib の読み込み失敗を検知したとき、ここに記録した内容をトーストとコンソールに出す。
+      // html_js_lib_* は core → papers → search → export の順に置く（html_js_lib_export 末尾の番兵と
+      // tools/tests/harness.mjs の loadFrontendLib() がこの並びを使う）。
+      window.scriptLoadErrors = [];
+      window.addEventListener("error", function (e) {
+        if (window.scriptLoadErrors.length >= 10) return;
+        window.scriptLoadErrors.push({
+          message: String((e && e.message) || "不明なエラー"),
+          line: (e && e.lineno) || 0,
+          column: (e && e.colno) || 0,
+        });
+      });
+    </script>
+    <?!= include('html_js_lib_core') ?>
+    <?!= include('html_js_lib_papers') ?>
+    <?!= include('html_js_lib_search') ?>
+    <?!= include('html_js_lib_export') ?>
+    <!-- 画面スクリプト: 共有状態（html_js_state）を最初に置く。各ファイルの DOMContentLoaded はこの順に走る
+         （html_js_main の初期化処理が最初）。並びと各ファイルの責務は .claude/rules/frontend.md を参照 -->
+    <?!= include('html_js_state') ?>
+    <?!= include('html_js_main') ?>
+    <?!= include('html_js_jobs') ?>
+    <?!= include('html_js_paper_modal') ?>
+    <?!= include('html_js_search_formula') ?>
+    <?!= include('html_js_search_results') ?>
+    <?!= include('html_js_search_pipeline') ?>
+    <?!= include('html_js_search_history') ?>
+    <?!= include('html_js_database') ?>
+    <?!= include('html_js_database_actions') ?>
+    <?!= include('html_js_database_export') ?>
+    <?!= include('html_js_settings') ?>
+  </body>
+</html>

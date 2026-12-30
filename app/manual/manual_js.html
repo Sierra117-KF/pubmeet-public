@@ -1,0 +1,331 @@
+<script>
+  document.addEventListener("DOMContentLoaded", function () {
+    const MOBILE_BREAKPOINT = 768;
+    const menuToggle = document.getElementById("menuToggle");
+    const mobileHeader = document.getElementById("mobileHeader");
+    const sidebar = document.getElementById("sidebar");
+    const sidebarOverlay = document.getElementById("sidebarOverlay");
+    const sidebarClose = document.getElementById("sidebarClose");
+    const mobileCurrentSection = document.getElementById("mobileCurrentSection");
+    const backToTopBtn = document.getElementById("backToTop");
+    const tocList = document.querySelector(".toc-list");
+
+    const prefersReducedMotion =
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    function isMobileView() {
+      return window.innerWidth <= MOBILE_BREAKPOINT;
+    }
+
+    // === サイドバートグル（モバイル用） ===
+    function openSidebar() {
+      if (sidebar) sidebar.classList.add("open");
+      if (sidebarOverlay) sidebarOverlay.classList.add("active");
+      if (menuToggle) menuToggle.setAttribute("aria-expanded", "true");
+    }
+
+    function closeSidebar() {
+      if (sidebar) sidebar.classList.remove("open");
+      if (sidebarOverlay) sidebarOverlay.classList.remove("active");
+      if (menuToggle) menuToggle.setAttribute("aria-expanded", "false");
+    }
+
+    function toggleSidebar() {
+      if (sidebar && sidebar.classList.contains("open")) {
+        closeSidebar();
+      } else {
+        openSidebar();
+      }
+    }
+
+    if (menuToggle) menuToggle.addEventListener("click", toggleSidebar);
+    if (sidebarClose) sidebarClose.addEventListener("click", closeSidebar);
+    if (sidebarOverlay) sidebarOverlay.addEventListener("click", closeSidebar);
+
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape" && sidebar && sidebar.classList.contains("open")) {
+        closeSidebar();
+        if (menuToggle) menuToggle.focus();
+      }
+    });
+
+    // === セクション一覧の収集と目次の整合性ガード ===
+    const sections = Array.from(document.querySelectorAll(".section[id]"));
+    const sectionMap = new Map();
+    sections.forEach(function (sec) {
+      sectionMap.set(sec.id, sec);
+    });
+
+    // 万一、本文に存在しないIDを指す目次項目があれば無効化ではなく非表示にして不整合を防ぐ
+    let tocLinks = Array.from(document.querySelectorAll(".toc-link"));
+    const tocLinkMap = new Map();
+    tocLinks.forEach(function (link) {
+      const href = link.getAttribute("href") || "";
+      const targetId = href.startsWith("#") ? href.slice(1) : "";
+      if (!targetId || !sectionMap.has(targetId)) {
+        const item = link.closest(".toc-item");
+        if (item) item.style.display = "none";
+        return;
+      }
+      tocLinkMap.set(targetId, link);
+    });
+
+    // 本文に存在するのに目次に載っていないセクションがあれば末尾に自動補完する
+    if (tocList) {
+      sections.forEach(function (sec, idx) {
+        if (tocLinkMap.has(sec.id)) return;
+        const heading = sec.querySelector(".section-header h2");
+        const titleText = heading ? heading.textContent.trim() : sec.id;
+        const num = String(idx + 1).padStart(2, "0");
+        const li = document.createElement("li");
+        li.className = "toc-item";
+        const a = document.createElement("a");
+        a.href = "#" + sec.id;
+        a.className = "toc-link";
+        a.setAttribute("data-num", num);
+        const icon = document.createElement("i");
+        icon.className = "fas fa-bookmark";
+        icon.setAttribute("aria-hidden", "true");
+        const span = document.createElement("span");
+        span.textContent = titleText;
+        a.appendChild(icon);
+        a.appendChild(span);
+        li.appendChild(a);
+        tocList.appendChild(li);
+        tocLinkMap.set(sec.id, a);
+      });
+    }
+
+    tocLinks = Array.from(tocLinkMap.values());
+
+    // === アクティブ目次・モバイルヘッダー表示の更新 ===
+    let activeSectionId = "";
+    function setActiveSection(id) {
+      if (!id || id === activeSectionId) return;
+      activeSectionId = id;
+      tocLinks.forEach(function (link) {
+        const isCurrent = link.getAttribute("href") === "#" + id;
+        link.classList.toggle("active", isCurrent);
+        if (isCurrent) {
+          link.setAttribute("aria-current", "location");
+        } else {
+          link.removeAttribute("aria-current");
+        }
+      });
+
+      const activeLink = tocLinkMap.get(id);
+      if (mobileCurrentSection && activeLink) {
+        const num = activeLink.getAttribute("data-num") || "";
+        const labelEl = activeLink.querySelector("span");
+        const label = labelEl
+          ? labelEl.textContent.trim()
+          : activeLink.textContent.trim();
+        mobileCurrentSection.textContent = num ? num + " " + label : label;
+      }
+    }
+
+    // === 指定セクションへ確実にスクロールする ===
+    // GAS の 2重 iframe 環境・モバイル双方で確実に動作するよう、
+    // サイドバーを閉じて背景ロックを解除した次の描画フレームでスクロールを実行する
+    let manualScrollLockUntil = 0;
+
+    function getScrollOffset() {
+      if (isMobileView() && mobileHeader) {
+        const headerRect = mobileHeader.getBoundingClientRect();
+        if (headerRect.height > 0) {
+          return Math.ceil(headerRect.bottom + 12);
+        }
+        return 68;
+      }
+      return 24;
+    }
+
+    function scrollToSection(targetId, instant) {
+      const targetElement = sectionMap.get(targetId);
+      if (!targetElement) return;
+
+      setActiveSection(targetId);
+      manualScrollLockUntil = Date.now() + (instant ? 150 : 750);
+
+      const useInstant = instant || prefersReducedMotion;
+      const behavior = useInstant ? "instant" : "smooth";
+
+      if (sidebar && sidebar.classList.contains("open")) {
+        closeSidebar();
+      }
+
+      const docEl = document.documentElement;
+      const canWindowScroll =
+        docEl && docEl.scrollHeight > window.innerHeight + 2;
+
+      if (canWindowScroll && typeof window.scrollTo === "function") {
+        const offset = getScrollOffset();
+        const rect = targetElement.getBoundingClientRect();
+        const currentY =
+          window.pageYOffset !== undefined
+            ? window.pageYOffset
+            : docEl.scrollTop || 0;
+        const targetTop = Math.max(0, Math.round(rect.top + currentY - offset));
+        try {
+          window.scrollTo({ top: targetTop, behavior: behavior });
+        } catch (_) {
+          window.scrollTo(0, targetTop);
+        }
+      } else {
+        // 親フレーム側がスクロールする iframe 環境向けのフォールバック
+        try {
+          targetElement.scrollIntoView({ behavior: behavior, block: "start" });
+        } catch (_) {
+          targetElement.scrollIntoView(true);
+        }
+      }
+
+      try {
+        if (
+          window.history &&
+          typeof window.history.replaceState === "function"
+        ) {
+          window.history.replaceState(null, "", "#" + targetId);
+        }
+      } catch (_) {
+        // GAS iframe 内で履歴更新が制限される場合は無視する
+      }
+    }
+
+    // === TOCリンクのクリックハンドラ ===
+    tocLinks.forEach(function (link) {
+      link.addEventListener("click", function (e) {
+        e.preventDefault();
+        const href = this.getAttribute("href") || "";
+        const targetId = href.startsWith("#") ? href.slice(1) : "";
+        if (!targetId || !sectionMap.has(targetId)) {
+          closeSidebar();
+          return;
+        }
+        scrollToSection(targetId, false);
+      });
+    });
+
+    // === スクロール位置に応じたアクティブセクション＆先頭へ戻るボタンの更新 ===
+    let scrollTicking = false;
+
+    function updateOnScroll() {
+      scrollTicking = false;
+      const scrollY =
+        window.pageYOffset !== undefined
+          ? window.pageYOffset
+          : document.documentElement.scrollTop || 0;
+
+      if (backToTopBtn) {
+        backToTopBtn.classList.toggle("is-visible", scrollY > 320);
+      }
+
+      if (sections.length === 0) return;
+      if (Date.now() < manualScrollLockUntil) return;
+
+      const docHeight = document.documentElement.scrollHeight;
+      const reachedBottom =
+        window.innerHeight + scrollY >= docHeight - 24 && scrollY > 0;
+
+      if (reachedBottom) {
+        setActiveSection(sections[sections.length - 1].id);
+        return;
+      }
+
+      const threshold = isMobileView() ? 104 : 120;
+      let currentId = sections[0].id;
+      for (let i = 0; i < sections.length; i++) {
+        const rect = sections[i].getBoundingClientRect();
+        if (rect.top <= threshold) {
+          currentId = sections[i].id;
+        } else {
+          break;
+        }
+      }
+      setActiveSection(currentId);
+    }
+
+    function scheduleScrollUpdate() {
+      if (scrollTicking) return;
+      scrollTicking = true;
+      window.requestAnimationFrame(updateOnScroll);
+    }
+
+    window.addEventListener("scroll", scheduleScrollUpdate, { passive: true });
+    window.addEventListener("resize", function () {
+      if (!isMobileView() && sidebar && sidebar.classList.contains("open")) {
+        closeSidebar();
+      }
+      scheduleScrollUpdate();
+    });
+
+    // === 先頭へ戻るボタン ===
+    if (backToTopBtn) {
+      backToTopBtn.addEventListener("click", function () {
+        const behavior = prefersReducedMotion ? "instant" : "smooth";
+        const docEl = document.documentElement;
+        if (docEl && docEl.scrollHeight > window.innerHeight + 2) {
+          try {
+            window.scrollTo({ top: 0, behavior: behavior });
+          } catch (_) {
+            window.scrollTo(0, 0);
+          }
+        } else {
+          const topEl = document.getElementById("manualTop");
+          if (topEl) {
+            try {
+              topEl.scrollIntoView({ behavior: behavior, block: "start" });
+            } catch (_) {
+              topEl.scrollIntoView(true);
+            }
+          }
+        }
+        if (sections.length > 0) {
+          manualScrollLockUntil = Date.now() + 500;
+          setActiveSection(sections[0].id);
+        }
+      });
+    }
+
+    // === 初期状態の反映（URL ハッシュがあれば該当セクションへ移動） ===
+    const initialHash = window.location.hash
+      ? window.location.hash.slice(1)
+      : "";
+    if (initialHash && sectionMap.has(initialHash)) {
+      scrollToSection(initialHash, true);
+    } else if (sections.length > 0) {
+      setActiveSection(sections[0].id);
+      updateOnScroll();
+    }
+
+    // === アコーディオン / FAQ の共通開閉セットアップ ===
+    function bindExclusiveDisclosure(triggerSelector) {
+      const triggers = Array.from(document.querySelectorAll(triggerSelector));
+      triggers.forEach(function (trigger) {
+        trigger.addEventListener("click", function () {
+          const targetPanel = this.nextElementSibling;
+          if (!targetPanel) return;
+          const willOpen = !this.classList.contains("active");
+
+          // 同じグループ内の他の項目を閉じる
+          triggers.forEach(function (other) {
+            if (other === trigger) return;
+            other.classList.remove("active");
+            other.setAttribute("aria-expanded", "false");
+            if (other.nextElementSibling) {
+              other.nextElementSibling.classList.remove("is-open");
+            }
+          });
+
+          this.classList.toggle("active", willOpen);
+          this.setAttribute("aria-expanded", willOpen ? "true" : "false");
+          targetPanel.classList.toggle("is-open", willOpen);
+        });
+      });
+    }
+
+    bindExclusiveDisclosure(".accordion");
+    bindExclusiveDisclosure(".faq-question");
+  });
+</script>

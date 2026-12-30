@@ -1,0 +1,1087 @@
+<script>
+  // ============================================================
+  // html_js_database_actions.html
+  // 責務: DB シートと論文への書き込み操作のモーダル（シートの作成・コピー・名前変更・削除、アブストラクト翻訳、
+  //       撤回情報の最新化、論文の削除・他シートへのコピー/移動）
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    const viewDatabaseSheetInput = document.getElementById(
+      "view-database-sheet",
+    );
+    const openCreateSheetModalButton = document.getElementById(
+      "openCreateSheetModalButton",
+    );
+    const openCreateSheetModalFromSearchButton = document.getElementById(
+      "openCreateSheetModalFromSearchButton",
+    );
+    const openCopySheetModalButton = document.getElementById(
+      "openCopySheetModalButton",
+    );
+    const openRenameSheetModalButton = document.getElementById(
+      "openRenameSheetModalButton",
+    );
+    const openTranslateModalButton = document.getElementById(
+      "openTranslateModalButton",
+    );
+    const deleteSheetButton = document.getElementById("deleteSheetButton");
+    const refreshRetractionButton = document.getElementById(
+      "refreshRetractionButton",
+    );
+
+    // 絞り込み・ソート・段階描画・選択操作
+    const openTransferPapersModalButton = document.getElementById(
+      "openTransferPapersModalButton",
+    );
+    const openDeletePapersModalButton = document.getElementById(
+      "openDeletePapersModalButton",
+    );
+
+    // 個別論文削除モーダル
+    const deletePapersModal = document.getElementById("deletePapersModal");
+    const closeDeletePapersModal = document.getElementById(
+      "closeDeletePapersModal",
+    );
+    const cancelDeletePapersButton = document.getElementById(
+      "cancelDeletePapersButton",
+    );
+    const confirmDeletePapersButton = document.getElementById(
+      "confirmDeletePapersButton",
+    );
+    const deletePapersSheetNameSpan = document.getElementById(
+      "delete-papers-sheet-name",
+    );
+    const deletePapersCountSpan = document.getElementById("delete-papers-count");
+
+    // 個別論文コピー／移動モーダル
+    const transferPapersModal = document.getElementById("transferPapersModal");
+    const closeTransferPapersModal = document.getElementById(
+      "closeTransferPapersModal",
+    );
+    const cancelTransferPapersButton = document.getElementById(
+      "cancelTransferPapersButton",
+    );
+    const transferPapersForm = document.getElementById("transfer-papers-form");
+    const transferSourceSheetLabel = document.getElementById(
+      "transfer-source-sheet-label",
+    );
+    const transferPapersCountBadge = document.getElementById(
+      "transfer-papers-count-badge",
+    );
+    const transferModeCopyRadio = document.getElementById("transfer-mode-copy");
+    const transferModeMoveRadio = document.getElementById("transfer-mode-move");
+    const transferTargetSheetSelect = document.getElementById(
+      "transfer-target-sheet",
+    );
+    const transferDuplicateOptionBox = document.getElementById(
+      "transfer-duplicate-option-box",
+    );
+    const transferDeleteDuplicateCheckbox = document.getElementById(
+      "transfer-delete-duplicate",
+    );
+    const confirmTransferPapersLabel = document.getElementById(
+      "confirmTransferPapersLabel",
+    );
+
+    // 新規作成モーダル
+    const createSheetModal = document.getElementById("createSheetModal");
+    const closeCreateSheetModal = document.getElementById(
+      "closeCreateSheetModal",
+    );
+    const cancelCreateSheetButton = document.getElementById(
+      "cancelCreateSheetButton",
+    );
+    const createSheetForm = document.getElementById("create-sheet-form");
+    const newSheetNameInput = document.getElementById("new-sheet-name");
+
+    // コピーモーダル
+    const copySheetModal = document.getElementById("copySheetModal");
+    const closeCopySheetModal = document.getElementById("closeCopySheetModal");
+    const cancelCopySheetButton = document.getElementById(
+      "cancelCopySheetButton",
+    );
+    const copySheetForm = document.getElementById("copy-sheet-form");
+    const copySourceSheetLabel = document.getElementById(
+      "copy-source-sheet-label",
+    );
+    const copyNewSheetName = document.getElementById("copy-new-sheet-name");
+
+    // 名前変更モーダル
+    const renameSheetModal = document.getElementById("renameSheetModal");
+    const closeRenameSheetModal = document.getElementById(
+      "closeRenameSheetModal",
+    );
+    const cancelRenameSheetButton = document.getElementById(
+      "cancelRenameSheetButton",
+    );
+    const renameSheetForm = document.getElementById("rename-sheet-form");
+    const renameSourceSheetLabel = document.getElementById(
+      "rename-source-sheet-label",
+    );
+    const renameNewSheetName = document.getElementById("rename-new-sheet-name");
+
+    // 翻訳確認モーダル
+    const translateSheetModal = document.getElementById("translateSheetModal");
+    const closeTranslateModal = document.getElementById("closeTranslateModal");
+    const cancelTranslateButton = document.getElementById(
+      "cancelTranslateButton",
+    );
+    const translateSheetForm = document.getElementById("translate-sheet-form");
+    const translateTargetSheetNameEl = document.getElementById(
+      "translate-target-sheet-name",
+    );
+    const translateSummaryStatEl = document.getElementById(
+      "translate-summary-stat",
+    );
+    const translateNoTargetNote = document.getElementById(
+      "translate-no-target-note",
+    );
+    const translateQuotaWarningNote = document.getElementById(
+      "translate-quota-warning-note",
+    );
+    const translateQuotaWarningText = document.getElementById(
+      "translate-quota-warning-text",
+    );
+
+    // 削除確認モーダル
+    const deleteSheetModal = document.getElementById("deleteSheetModal");
+    const closeDeleteModal = document.getElementById("closeDeleteModal");
+    const cancelDeleteButton = document.getElementById("cancelDeleteButton");
+    const confirmDeleteButton = document.getElementById("confirmDeleteButton");
+    const deleteSheetNameSpan = document.getElementById("delete-sheet-name");
+
+    // モーダルを開いたときの対象シート名を固定保持（表示中の状態変化による取り違え防止）
+    let pendingCopySourceSheet = "";
+    let pendingRenameSourceSheet = "";
+    let pendingTranslateSheetName = "";
+    let pendingDeleteSheetName = "";
+
+    // --- 新規シート作成モーダルを開く ---
+    function openCreateSheetModal() {
+      if (!createSheetModal || !newSheetNameInput) return;
+      newSheetNameInput.value = "";
+      createSheetModal.classList.add("show");
+    }
+    window.openCreateSheetModal = openCreateSheetModal; // html_js_database からも呼ぶ
+
+    /**
+     * 新しく作ったシート（作成・コピー）を一覧へ反映する。
+     * DB ページ表示中ならそのシートへ切り替えて開き、新規作成時に検索ページ表示中なら保存先に自動選択する。
+     * それ以外は一覧（セレクトの選択肢）だけ更新する。
+     * @param {string} sheetName
+     * @param {object} [opts]
+     * @param {boolean} [opts.allowSearchSelect] - true のとき検索ページ表示中なら保存先シートに自動選択する
+     * @returns {string} 反映先（"database" | "search" | ""）
+     */
+    function refreshSheetsAfterCreate(sheetName, opts) {
+      if (window.isPageActive("database-view")) {
+        window.refreshDatabaseSheets({
+          selectSheet: sheetName,
+          autoLoad: true,
+          silentLoad: true,
+        });
+        return "database";
+      }
+      if (
+        opts &&
+        opts.allowSearchSelect &&
+        window.isPageActive("pubmed-search")
+      ) {
+        window.refreshDatabaseSheets({
+          selectSearchSheet: sheetName,
+        });
+        return "search";
+      }
+      window.refreshDatabaseSheets();
+      return "";
+    }
+
+    /** 新シート作成・コピー後のトースト追記文 */
+    function buildNewSheetHint(sheetName, appliedTarget) {
+      if (appliedTarget === "database") return "";
+      if (appliedTarget === "search") {
+        return " 保存先データベースシートに自動で選択しました。";
+      }
+      return ` 「データベース管理」ページで「${sheetName}」を選択すると確認できます。`;
+    }
+
+    // --- アブストラクト翻訳の実行本体（チャンク実行） ---
+    // 「翻訳対象の確認（prepareTranslationTargets）→ 12 件ずつ翻訳（translateAbstractsChunk）」を
+    // 1 つの排他ジョブで貫通させ、右下カードに件数・％・バッチ数・進捗バー・中断ボタンを出す。
+    // 訳は PM_AbstractJa 列に保存され、C 列の原文は残る。
+    // 中断・上限到達・エラーで止まっても、それまでのバッチの翻訳はシートに保存済み（再実行で続きから翻訳する）。
+    function executeTranslateAbstracts(databaseSheet, opts) {
+      const modalWarnedQuota = !!(opts && opts.modalWarnedQuota);
+      const job = window.beginExclusiveJob({
+        key: "translateAbstractsJob",
+        label: "アブストラクト翻訳",
+        status: `「${databaseSheet}」の翻訳対象を確認中...`,
+      });
+      if (!job) return;
+
+      // 完了時の画面反映。翻訳があり、かつ対象シートを表示中のときだけ再読み込みする（別シートへ切り替えていたら触らない）
+      const reflectResult = function (translatedCount) {
+        if (
+          translatedCount > 0 &&
+          appState.currentLoadedDatabaseSheet === databaseSheet
+        ) {
+          window.loadDatabaseSheetByName(databaseSheet, {
+            silent: true,
+            keepFilters: true,
+          });
+        }
+      };
+
+      window.callServer(
+        "prepareTranslationTargets",
+        { databaseSheet: databaseSheet },
+        {
+          operation: "翻訳対象の確認",
+          job: job,
+          status: `「${databaseSheet}」の翻訳対象を確認中...`,
+          onSuccess: function (response) {
+            const data = response.data || {};
+            const targets = Array.isArray(data.targets) ? data.targets : [];
+            if (targets.length === 0) {
+              job.finish({ type: "silent" });
+              const msg = "翻訳対象のアブストラクトが見つかりませんでした。";
+              window.updateStatus(msg, "info");
+              window.showToast("info", "翻訳対象なし", msg);
+              return;
+            }
+
+            let stats = null;
+            let quotaExceeded = false;
+            const jobPatch = {
+              cancelNote:
+                "中断を受け付けました。現在のバッチの翻訳と保存が終わったら停止します（翻訳済みの分は保存されます）...",
+            };
+            if (window.shouldWarnTranslationQuota(targets.length)) {
+              jobPatch.note =
+                "件数が多いため 1 日の翻訳上限に達する可能性があります（翻訳済みの分は保存され、翌日以降に再開できます）。";
+              // シート未読込のまま確認モーダルから実行した場合など、モーダルで未警告のときだけトーストでも注意を出す
+              if (!modalWarnedQuota) {
+                window.showToast(
+                  "warning",
+                  "翻訳件数が多めです",
+                  window.buildTranslationQuotaWarningMessage(targets.length),
+                  8000,
+                );
+              }
+            }
+            job.update(jobPatch);
+            const controller = window.callServerInChunks(
+              "translateAbstractsChunk",
+              targets,
+              {
+                job: job,
+                operation: "アブストラクト翻訳",
+                chunkSize: Number(data.chunkSize) || 12,
+                buildParams: function (chunkItems) {
+                  return { databaseSheet: databaseSheet, targets: chunkItems };
+                },
+                formatProgress: window.formatTranslationProgressText,
+                suppressErrorNotice: function (_msg, summary) {
+                  const errData =
+                    summary &&
+                    summary.errorResponse &&
+                    summary.errorResponse.data
+                      ? summary.errorResponse.data
+                      : null;
+                  return !!(errData && errData.quotaExceeded && !errData.writeFailed);
+                },
+                onChunkSuccess: function (chunkResponse) {
+                  const chunkData = chunkResponse && chunkResponse.data;
+                  stats = window.mergeTranslationChunkStats(stats, chunkData);
+                  if (chunkData && chunkData.quotaExceeded) {
+                    quotaExceeded = true;
+                    // 残りチャンクを送らずに即座に打ち切る（翻訳済みの分はすでにサーバー側で保存済み）
+                    return false;
+                  }
+                },
+                onComplete: function (summary) {
+                  // 親ジョブ配下のため、完了・中断・上限到達の通知と finish はここで行う（通常エラーのトーストは表示済み）
+                  job.finish({ type: "silent" });
+                  const errData =
+                    summary &&
+                    summary.errorResponse &&
+                    summary.errorResponse.data
+                      ? summary.errorResponse.data
+                      : null;
+                  const writeFailed = !!(errData && errData.writeFailed);
+                  if (errData && errData.quotaExceeded && !writeFailed) {
+                    quotaExceeded = true;
+                  }
+                  const failed = !!summary.error && !quotaExceeded;
+                  const result = window.buildTranslationSummary(stats, {
+                    targetCount: targets.length,
+                    processedCount: summary.completedCount,
+                    cancelled: summary.cancelled,
+                    failed: failed,
+                    quotaExceeded: quotaExceeded,
+                  });
+                  const translatedCount = stats ? stats.translatedCount : 0;
+                  reflectResult(translatedCount);
+                  window.updateStatus(result.message, result.type);
+                  if (quotaExceeded) {
+                    window.showToast(
+                      result.type,
+                      result.title,
+                      result.message,
+                      10000,
+                      { place: "database", sheet: databaseSheet },
+                    );
+                  } else if (!failed || translatedCount > 0) {
+                    window.showToast(
+                      failed ? "warning" : result.type,
+                      failed ? "翻訳済みの分は保存済み" : result.title,
+                      result.message,
+                      result.type === "success" ? 5000 : 10000,
+                      { place: "database", sheet: databaseSheet },
+                    );
+                  }
+                },
+              },
+            );
+            // 同期エラーで開始できなかった場合は onComplete が呼ばれないため、ここでジョブを解放する
+            if (!controller) {
+              job.finish({ type: "silent" });
+            }
+          },
+          onError: function () {
+            job.finish({ type: "silent" });
+          },
+        },
+      );
+    }
+
+    // --- 撤回情報を最新化（チャンク実行：100 PMID ずつ） ---
+    if (refreshRetractionButton) {
+      refreshRetractionButton.addEventListener("click", function () {
+        const databaseSheet = window.getSelectedSheet("撤回情報を最新化する");
+        if (!databaseSheet) return;
+        const papers = appState.currentDatabasePapers || [];
+        if (
+          appState.currentLoadedDatabaseSheet !== databaseSheet ||
+          papers.length === 0
+        ) {
+          window.showToast(
+            "info",
+            "対象なし",
+            "先にデータベースシートを読み込んでください。",
+          );
+          return;
+        }
+
+        const pmidSet = new Set();
+        const pmids = [];
+        papers.forEach(function (p) {
+          const id = window.getPaperPmid(p);
+          if (id && !pmidSet.has(id)) {
+            pmidSet.add(id);
+            pmids.push(id);
+          }
+        });
+        if (pmids.length === 0) {
+          window.showToast(
+            "info",
+            "照会対象なし",
+            "PMID が登録されている論文がないため撤回情報を照会できません。",
+          );
+          return;
+        }
+
+        const totals = {
+          updatedRows: 0,
+          notFoundCount: 0,
+          retractedCount: 0,
+          concernCount: 0,
+          noticeCount: 0,
+        };
+
+        window.callServerInChunks("refreshRetractionStatusChunk", pmids, {
+          chunkSize: 100,
+          operation: "撤回情報の最新化",
+          progressLabel: `「${databaseSheet}」の撤回情報を最新化中`,
+          buildParams: function (chunkPmids) {
+            return { databaseSheet: databaseSheet, pmids: chunkPmids };
+          },
+          onChunkSuccess: function (response) {
+            const d = (response && response.data) || {};
+            totals.updatedRows += Number(d.updatedRows) || 0;
+            totals.notFoundCount += Number(d.notFoundCount) || 0;
+            totals.retractedCount += Number(d.retractedCount) || 0;
+            totals.concernCount += Number(d.concernCount) || 0;
+            totals.noticeCount += Number(d.noticeCount) || 0;
+          },
+          onComplete: function (summary) {
+            // 更新したシートを表示中のときだけ再読み込みする（別シート閲覧中は触らない）
+            if (
+              summary.completedBatches > 0 &&
+              appState.currentLoadedDatabaseSheet === databaseSheet
+            ) {
+              window.loadDatabaseSheetByName(databaseSheet, {
+                silent: true,
+                keepFilters: true,
+                keepSelection: true,
+              });
+            }
+            if (!summary.error && !summary.cancelled) {
+              const parts = [`${totals.updatedRows}行の撤回情報を最新化しました`];
+              if (totals.retractedCount > 0) {
+                parts.push(`撤回済み ${totals.retractedCount}件`);
+              }
+              if (totals.concernCount > 0) {
+                parts.push(`懸念表明 ${totals.concernCount}件`);
+              }
+              if (totals.noticeCount > 0) {
+                parts.push(`撤回通知 ${totals.noticeCount}件`);
+              }
+              if (totals.notFoundCount > 0) {
+                parts.push(
+                  `PubMed未返却 ${totals.notFoundCount}件（既存状態を維持）`,
+                );
+              }
+              const hasAlert =
+                totals.retractedCount > 0 ||
+                totals.concernCount > 0 ||
+                totals.notFoundCount > 0;
+              window.showToast(
+                hasAlert ? "warning" : "success",
+                "撤回情報の最新化完了",
+                parts.join(" / "),
+                hasAlert ? 8000 : 5000,
+                { place: "database", sheet: databaseSheet },
+              );
+            }
+          },
+        });
+      });
+    }
+
+    /**
+     * 選択中の論文に、今の絞り込みで一覧に出ていないものがあれば、その件数を確認モーダルに出す
+     * （選択は絞り込みを変えても残るので、見えていない論文まで削除・移動することに気づけるように）
+     * @param {string} idPrefix - "delete-papers" | "transfer-papers"
+     */
+    function syncHiddenSelectionNote(idPrefix) {
+      const note = document.getElementById(idPrefix + "-hidden-note");
+      const text = document.getElementById(idPrefix + "-hidden-text");
+      if (!note || !text) return;
+      const hidden = window.countHiddenSelection(
+        appState.selectedDbPaperIndices,
+        appState.dbFilteredIndices,
+      );
+      text.textContent =
+        hidden > 0
+          ? `このうち ${hidden}件は、今の絞り込みでは一覧に表示されていない論文です。`
+          : "";
+      note.style.display = hidden > 0 ? "" : "none";
+    }
+
+    /**
+     * 確認モーダルを開いた時点のシート名と、選択中の論文の照合キー（PMID など）を控える。
+     * 確認している間に別の処理が完了して一覧や選択が変わっても、画面に出した件数・論文のとおりに実行するため。
+     * 番号ではなくキーで控えるので、行のずれや既に消えた論文はサーバーの照合で見分けられる
+     * @returns {{ sheet: string, targets: Array<object> }|null} 選択が無ければ null
+     */
+    function captureSelectedPapers() {
+      const sheet = appState.currentLoadedDatabaseSheet;
+      const targets = window.buildSelectedPaperTargets();
+      return sheet && targets.length > 0 ? { sheet: sheet, targets: targets } : null;
+    }
+    let pendingDelete = null;
+    let pendingTransfer = null;
+
+    // --- 個別論文の削除モーダル ---
+    if (openDeletePapersModalButton) {
+      openDeletePapersModalButton.addEventListener("click", function () {
+        if (!deletePapersModal) return;
+        const captured = captureSelectedPapers();
+        if (!captured) return;
+        pendingDelete = captured;
+        if (deletePapersSheetNameSpan) {
+          deletePapersSheetNameSpan.textContent = captured.sheet;
+        }
+        if (deletePapersCountSpan) {
+          deletePapersCountSpan.textContent = String(captured.targets.length);
+        }
+        syncHiddenSelectionNote("delete-papers");
+        deletePapersModal.classList.add("show");
+      });
+    }
+    [closeDeletePapersModal, cancelDeletePapersButton].forEach(function (btn) {
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        if (deletePapersModal) deletePapersModal.classList.remove("show");
+      });
+    });
+    if (confirmDeletePapersButton) {
+      confirmDeletePapersButton.addEventListener("click", function () {
+        if (window.notifyIfExclusiveJobBusy()) return;
+        const captured = pendingDelete;
+        pendingDelete = null;
+        if (deletePapersModal) deletePapersModal.classList.remove("show");
+        if (!captured) return;
+        const databaseSheet = captured.sheet;
+        const targets = captured.targets;
+
+        window.callServer(
+          "deletePapersFromDatabase",
+          { databaseSheet: databaseSheet, targets: targets },
+          {
+            operation: "論文の削除",
+            lockKey: "deletePapersFromDatabase",
+            exclusive: true,
+            status: `「${databaseSheet}」から ${targets.length} 件の論文を削除中...`,
+            onSuccess: function (response) {
+              if (typeof window.invalidateSearchSavedPmids === "function") {
+                window.invalidateSearchSavedPmids([databaseSheet]);
+              }
+              window.updateStatus(response.message || "削除しました。", "success");
+              window.showToast(
+                "success",
+                "削除完了",
+                response.message || `${targets.length}件の論文を削除しました。`,
+              );
+              // 削除したシートを表示中のときだけ選択を解除して再読み込みする（別シート閲覧中は触らない）
+              if (appState.currentLoadedDatabaseSheet === databaseSheet) {
+                window.clearDatabaseSelection();
+                window.loadDatabaseSheetByName(databaseSheet, {
+                  silent: true,
+                  keepFilters: true,
+                });
+              }
+            },
+          },
+        );
+      });
+    }
+
+    // --- 個別論文 他シートへコピー／移動モーダル ---
+    function syncTransferModeUI() {
+      const isMove = !!(transferModeMoveRadio && transferModeMoveRadio.checked);
+      if (transferDuplicateOptionBox) {
+        transferDuplicateOptionBox.style.display = isMove ? "block" : "none";
+      }
+      if (!isMove && transferDeleteDuplicateCheckbox) {
+        transferDeleteDuplicateCheckbox.checked = false;
+      }
+      if (confirmTransferPapersLabel) {
+        confirmTransferPapersLabel.textContent = isMove
+          ? "移動を実行"
+          : "コピーを実行";
+      }
+    }
+
+    if (openTransferPapersModalButton) {
+      openTransferPapersModalButton.addEventListener("click", function () {
+        if (!transferPapersModal || !transferTargetSheetSelect) return;
+        const captured = captureSelectedPapers();
+        if (!captured) return;
+        const sourceSheet = captured.sheet;
+
+        const candidates = (appState.databaseSheetNames || []).filter(
+          function (name) {
+            return name !== sourceSheet;
+          },
+        );
+        if (candidates.length === 0) {
+          window.showToast(
+            "info",
+            "転記先シートがありません",
+            "コピー・移動先となる別のデータベースシートを先に作成してください。",
+          );
+          return;
+        }
+
+        pendingTransfer = captured;
+        if (transferSourceSheetLabel) {
+          transferSourceSheetLabel.textContent = sourceSheet;
+        }
+        if (transferPapersCountBadge) {
+          transferPapersCountBadge.textContent = `${captured.targets.length}件`;
+        }
+        syncHiddenSelectionNote("transfer-papers");
+        while (transferTargetSheetSelect.options.length > 1) {
+          transferTargetSheetSelect.remove(1);
+        }
+        candidates.forEach(function (name) {
+          const opt = document.createElement("option");
+          opt.value = name;
+          opt.textContent = name;
+          transferTargetSheetSelect.appendChild(opt);
+        });
+        transferTargetSheetSelect.value = candidates[0] || "";
+        if (transferModeCopyRadio) transferModeCopyRadio.checked = true;
+        if (transferDeleteDuplicateCheckbox) {
+          transferDeleteDuplicateCheckbox.checked = false;
+        }
+        syncTransferModeUI();
+        transferPapersModal.classList.add("show");
+      });
+    }
+    [transferModeCopyRadio, transferModeMoveRadio].forEach(function (radio) {
+      if (!radio) return;
+      radio.addEventListener("change", syncTransferModeUI);
+    });
+    [closeTransferPapersModal, cancelTransferPapersButton].forEach(
+      function (btn) {
+        if (!btn) return;
+        btn.addEventListener("click", function () {
+          if (transferPapersModal) transferPapersModal.classList.remove("show");
+        });
+      },
+    );
+    if (transferPapersForm) {
+      transferPapersForm.addEventListener("submit", function (event) {
+        event.preventDefault();
+        if (window.notifyIfExclusiveJobBusy()) return;
+        if (!pendingTransfer) return;
+        const sourceSheet = pendingTransfer.sheet;
+        const targets = pendingTransfer.targets;
+        const targetSheet = transferTargetSheetSelect
+          ? transferTargetSheetSelect.value.trim()
+          : "";
+        const isMove = !!(transferModeMoveRadio && transferModeMoveRadio.checked);
+        const deleteDuplicateFromSource = !!(
+          isMove &&
+          transferDeleteDuplicateCheckbox &&
+          transferDeleteDuplicateCheckbox.checked
+        );
+
+        if (!targetSheet) {
+          window.showToast(
+            "error",
+            "入力エラー",
+            "転記先のデータベースシートを選択してください。",
+          );
+          return;
+        }
+        pendingTransfer = null;
+        if (transferPapersModal) transferPapersModal.classList.remove("show");
+
+        const actionLabel = isMove ? "移動" : "コピー";
+        window.callServer(
+          "copyOrMovePapersToDatabase",
+          {
+            sourceSheet: sourceSheet,
+            targetSheet: targetSheet,
+            targets: targets,
+            move: isMove,
+            deleteDuplicateFromSource: deleteDuplicateFromSource,
+          },
+          {
+            operation: `論文の${actionLabel}`,
+            lockKey: "copyOrMovePapersToDatabase",
+            exclusive: true,
+            status: `${targets.length}件の論文を「${sourceSheet}」から「${targetSheet}」へ${actionLabel}中...`,
+            onSuccess: function (response) {
+              const d = (response && response.data) || {};
+              const hasNote = d.duplicateCount > 0 || d.notFoundCount > 0;
+              if (typeof window.invalidateSearchSavedPmids === "function") {
+                const affected = [targetSheet];
+                if (isMove && d.deletedFromSourceCount > 0) {
+                  affected.push(sourceSheet);
+                }
+                window.invalidateSearchSavedPmids(affected);
+              }
+              window.updateStatus(
+                response.message || `${actionLabel}が完了しました。`,
+                hasNote ? "warning" : "success",
+              );
+              window.showToast(
+                hasNote ? "warning" : "success",
+                `${actionLabel}完了`,
+                response.message || `${actionLabel}が完了しました。`,
+                hasNote ? 7000 : 5000,
+                {
+                  place: "database",
+                  sheet: targetSheet,
+                  reload: true,
+                  label: `${actionLabel}先を見る`,
+                },
+              );
+              // 移動元シートを表示中のときだけ選択を解除して再読み込みする（別シート閲覧中は触らない）
+              if (
+                isMove &&
+                d.deletedFromSourceCount > 0 &&
+                appState.currentLoadedDatabaseSheet === sourceSheet
+              ) {
+                window.clearDatabaseSelection();
+                window.loadDatabaseSheetByName(sourceSheet, {
+                  silent: true,
+                  keepFilters: true,
+                });
+              }
+            },
+          },
+        );
+      });
+    }
+
+    // --- 新規シート作成モーダル開閉＆送信 ---
+    if (openCreateSheetModalButton) {
+      openCreateSheetModalButton.addEventListener("click", openCreateSheetModal);
+    }
+    if (openCreateSheetModalFromSearchButton) {
+      openCreateSheetModalFromSearchButton.addEventListener(
+        "click",
+        openCreateSheetModal,
+      );
+    }
+
+    [closeCreateSheetModal, cancelCreateSheetButton].forEach(function (btn) {
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        if (createSheetModal) createSheetModal.classList.remove("show");
+      });
+    });
+
+    if (createSheetForm && newSheetNameInput) {
+      createSheetForm.addEventListener("submit", function (event) {
+        event.preventDefault();
+        if (window.notifyIfExclusiveJobBusy()) return;
+        const newSheetName = newSheetNameInput.value.trim();
+        if (!newSheetName) {
+          window.showToast(
+            "error",
+            "入力エラー",
+            "作成するシート名を入力してください。",
+          );
+          return;
+        }
+        if (createSheetModal) createSheetModal.classList.remove("show");
+        window.callServer(
+          "createNewDatabaseSheet",
+          { sheetName: newSheetName },
+          {
+            operation: "データベースシート作成",
+            lockKey: "createNewDatabaseSheet",
+            exclusive: true,
+            status: `新しいデータベースシート「${newSheetName}」を作成中...`,
+            onSuccess: function (response) {
+              const createdName = response.newSheetName || newSheetName;
+              newSheetNameInput.value = "";
+              // DB ページ表示中なら自動で選択＆開き、検索ページ表示中なら保存先に自動選択する
+              const appliedTarget = refreshSheetsAfterCreate(createdName, {
+                allowSearchSelect: true,
+              });
+              window.updateStatus(response.message, "success");
+              window.showToast(
+                "success",
+                "シート作成完了",
+                (response.message || "") +
+                  buildNewSheetHint(createdName, appliedTarget),
+              );
+            },
+          },
+        );
+      });
+    }
+
+    // --- シートコピーモーダル開閉＆送信 ---
+    if (openCopySheetModalButton) {
+      openCopySheetModalButton.addEventListener("click", function () {
+        if (!copySheetModal || !copyNewSheetName) return;
+        const selectedSheet = window.getSelectedSheet("コピーする");
+        if (!selectedSheet) return;
+        pendingCopySourceSheet = selectedSheet;
+        if (copySourceSheetLabel) {
+          copySourceSheetLabel.textContent = selectedSheet;
+        }
+        copyNewSheetName.value = window.suggestUniqueSheetName(
+          selectedSheet,
+          "_Copy",
+        );
+        copySheetModal.classList.add("show");
+        copyNewSheetName.focus();
+        copyNewSheetName.select();
+      });
+    }
+
+    [closeCopySheetModal, cancelCopySheetButton].forEach(function (btn) {
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        pendingCopySourceSheet = "";
+        if (copySheetModal) copySheetModal.classList.remove("show");
+      });
+    });
+
+    if (copySheetForm && copyNewSheetName) {
+      copySheetForm.addEventListener("submit", function (event) {
+        event.preventDefault();
+        if (window.notifyIfExclusiveJobBusy()) return;
+        const sourceSheetName =
+          pendingCopySourceSheet || window.getSelectedSheet("コピーする");
+        const newSheetName = copyNewSheetName.value.trim();
+        if (!sourceSheetName || !newSheetName) {
+          window.showToast(
+            "error",
+            "入力エラー",
+            "コピー元シートと新しいシート名を入力してください。",
+          );
+          return;
+        }
+        pendingCopySourceSheet = "";
+        if (copySheetModal) copySheetModal.classList.remove("show");
+
+        window.callServer(
+          "copyDatabaseSheet",
+          { sourceSheetName: sourceSheetName, newSheetName: newSheetName },
+          {
+            operation: "データベースシートコピー",
+            lockKey: "copyDatabaseSheet",
+            exclusive: true,
+            status: `データベースシート「${sourceSheetName}」を「${newSheetName}」へコピー中...`,
+            onSuccess: function (response) {
+              const copiedName = response.newSheetName || newSheetName;
+              copyNewSheetName.value = "";
+              // DB ページ表示中ならコピーしたシートを自動で選択＆開く（別ページ表示中は一覧だけ更新）
+              const appliedTarget = refreshSheetsAfterCreate(copiedName);
+              window.updateStatus(response.message, "success");
+              window.showToast(
+                "success",
+                "シートコピー完了",
+                (response.message || "") +
+                  buildNewSheetHint(copiedName, appliedTarget),
+              );
+            },
+          },
+        );
+      });
+    }
+
+    // --- シート名変更モーダル開閉＆送信 ---
+    if (openRenameSheetModalButton) {
+      openRenameSheetModalButton.addEventListener("click", function () {
+        if (!renameSheetModal || !renameNewSheetName) return;
+        const selectedSheet = window.getSelectedSheet("名前を変更する");
+        if (!selectedSheet) return;
+        pendingRenameSourceSheet = selectedSheet;
+        if (renameSourceSheetLabel) {
+          renameSourceSheetLabel.textContent = selectedSheet;
+        }
+        renameNewSheetName.value = selectedSheet;
+        renameSheetModal.classList.add("show");
+        renameNewSheetName.focus();
+        renameNewSheetName.select();
+      });
+    }
+
+    [closeRenameSheetModal, cancelRenameSheetButton].forEach(function (btn) {
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        pendingRenameSourceSheet = "";
+        if (renameSheetModal) renameSheetModal.classList.remove("show");
+      });
+    });
+
+    if (renameSheetForm && renameNewSheetName) {
+      renameSheetForm.addEventListener("submit", function (event) {
+        event.preventDefault();
+        if (window.notifyIfExclusiveJobBusy()) return;
+        const sourceSheetName =
+          pendingRenameSourceSheet || window.getSelectedSheet("名前を変更する");
+        const newSheetName = renameNewSheetName.value.trim();
+        if (!sourceSheetName || !newSheetName) {
+          window.showToast(
+            "error",
+            "入力エラー",
+            "変更前のシート名と新しいシート名を入力してください。",
+          );
+          return;
+        }
+        if (sourceSheetName === newSheetName) {
+          window.showToast(
+            "error",
+            "入力エラー",
+            "変更前と同じシート名です。別の名前を入力してください。",
+          );
+          return;
+        }
+        pendingRenameSourceSheet = "";
+        if (renameSheetModal) renameSheetModal.classList.remove("show");
+
+        window.callServer(
+          "renameDatabaseSheet",
+          { sourceSheetName: sourceSheetName, newSheetName: newSheetName },
+          {
+            operation: "データベースシート名変更",
+            lockKey: "renameDatabaseSheet",
+            exclusive: true,
+            status: `データベースシート「${sourceSheetName}」の名前を「${newSheetName}」へ変更中...`,
+            onSuccess: function (response) {
+              const oldName = response.oldSheetName || sourceSheetName;
+              const renamedName = response.newSheetName || newSheetName;
+              renameNewSheetName.value = "";
+              window.applyRenamedDatabaseSheet(oldName, renamedName);
+              window.updateStatus(response.message, "success");
+              window.showToast(
+                "success",
+                "シート名変更完了",
+                response.message ||
+                  `データベースシート名を「${oldName}」から「${renamedName}」へ変更しました。`,
+              );
+            },
+          },
+        );
+      });
+    }
+
+    // --- アブストラクト翻訳確認モーダル開閉＆送信 ---
+    if (openTranslateModalButton) {
+      openTranslateModalButton.addEventListener("click", function () {
+        if (!translateSheetModal) return;
+        const selectedSheet = window.getSelectedSheet("翻訳する");
+        if (!selectedSheet) return;
+
+        pendingTranslateSheetName = selectedSheet;
+        if (translateTargetSheetNameEl) {
+          translateTargetSheetNameEl.textContent = selectedSheet;
+        }
+
+        const isLoaded = appState.currentLoadedDatabaseSheet === selectedSheet;
+        const stats = isLoaded
+          ? window.getDatabasePaperStats(appState.currentDatabasePapers)
+          : null;
+
+        if (translateSummaryStatEl) {
+          if (stats) {
+            translateSummaryStatEl.textContent = `未翻訳 ${stats.untranslatedCount}件 / 全${stats.total}件`;
+            translateSummaryStatEl.style.display = "inline-flex";
+          } else {
+            translateSummaryStatEl.style.display = "none";
+          }
+        }
+        if (translateNoTargetNote) {
+          translateNoTargetNote.style.display =
+            stats && stats.untranslatedCount === 0 ? "flex" : "none";
+        }
+        const quotaWarningMessage = stats
+          ? window.buildTranslationQuotaWarningMessage(stats.untranslatedCount)
+          : "";
+        if (translateQuotaWarningNote && translateQuotaWarningText) {
+          if (quotaWarningMessage) {
+            translateQuotaWarningText.textContent = quotaWarningMessage;
+            translateQuotaWarningNote.style.display = "flex";
+          } else {
+            translateQuotaWarningText.textContent = "";
+            translateQuotaWarningNote.style.display = "none";
+          }
+        }
+        translateSheetModal.classList.add("show");
+      });
+    }
+
+    [closeTranslateModal, cancelTranslateButton].forEach(function (btn) {
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        pendingTranslateSheetName = "";
+        if (translateSheetModal) translateSheetModal.classList.remove("show");
+      });
+    });
+
+    if (translateSheetForm) {
+      translateSheetForm.addEventListener("submit", function (event) {
+        event.preventDefault();
+        // 別の処理の実行中はモーダルを閉じずに待機案内を出す
+        if (window.notifyIfExclusiveJobBusy()) return;
+        const targetSheet =
+          pendingTranslateSheetName || window.getSelectedSheet("翻訳する");
+        if (!targetSheet) return;
+        const modalWarnedQuota = !!(
+          translateQuotaWarningNote &&
+          translateQuotaWarningNote.style.display !== "none"
+        );
+
+        pendingTranslateSheetName = "";
+        if (translateSheetModal) translateSheetModal.classList.remove("show");
+        executeTranslateAbstracts(targetSheet, {
+          modalWarnedQuota: modalWarnedQuota,
+        });
+      });
+    }
+
+    // --- 削除ボタン処理（確認モーダルを開く） ---
+    if (deleteSheetButton) {
+      deleteSheetButton.addEventListener("click", function () {
+        if (!deleteSheetModal || !deleteSheetNameSpan) return;
+        const selectedSheet = window.getSelectedSheet("削除する");
+        if (!selectedSheet) return;
+        pendingDeleteSheetName = selectedSheet;
+        deleteSheetNameSpan.textContent = selectedSheet;
+        deleteSheetModal.classList.add("show");
+      });
+    }
+
+    // --- 削除モーダルを閉じる（× ボタン・キャンセル） ---
+    [closeDeleteModal, cancelDeleteButton].forEach(function (btn) {
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        pendingDeleteSheetName = "";
+        if (deleteSheetModal) deleteSheetModal.classList.remove("show");
+      });
+    });
+
+    // --- 削除確認ボタン処理 ---
+    if (confirmDeleteButton) {
+      confirmDeleteButton.addEventListener("click", function () {
+        if (!deleteSheetModal) return;
+        if (window.notifyIfExclusiveJobBusy()) return;
+        const targetSheet =
+          pendingDeleteSheetName || window.getSelectedSheet("削除する");
+        if (!targetSheet) return;
+        pendingDeleteSheetName = "";
+        deleteSheetModal.classList.remove("show");
+        window.callServer(
+          "deleteDatabase",
+          { sheetName: targetSheet },
+          {
+            operation: "データベースシート削除",
+            lockKey: "deleteDatabase",
+            exclusive: true,
+            status: `データベースシート「${targetSheet}」を削除中...`,
+            onSuccess: function (response) {
+              if (typeof window.invalidateSearchSavedPmids === "function") {
+                window.invalidateSearchSavedPmids([targetSheet]);
+              }
+              window.updateStatus(response.message, "success");
+              window.showToast("success", "シート削除完了", response.message);
+              // 削除したシートを表示・選択中のときだけ表示をリセットする（処理中に別シートへ切り替えていたら触らない）
+              const viewed = viewDatabaseSheetInput
+                ? viewDatabaseSheetInput.value.trim()
+                : "";
+              if (
+                viewed === targetSheet ||
+                appState.currentLoadedDatabaseSheet === targetSheet
+              ) {
+                if (viewDatabaseSheetInput) viewDatabaseSheetInput.value = "";
+                window.clearDatabasePapers();
+              }
+              // 一覧の再取得に失敗すると前の一覧を残すので、削除したシートは先に外しておく
+              window.populateSheetSelects(
+                (appState.databaseSheetNames || []).filter(function (name) {
+                  return name !== targetSheet;
+                }),
+              );
+              window.refreshDatabaseSheets();
+            },
+          },
+        );
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

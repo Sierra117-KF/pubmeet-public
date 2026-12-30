@@ -1,0 +1,1087 @@
+<script>
+  // ============================================================
+  // html_js_jobs.html
+  // 責務: 右下の通知（トースト・ステータス）・排他ジョブ（進捗カード・待機案内・誤離脱防止）・
+  //       サーバー呼び出し（callServer / callServerInChunks。GAS のサーバー関数を直接呼ぶのはこのファイルだけ）
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  // 画面下部フローティングのステータス表示（#statusMessage）の制御状態
+  let statusAutoHideTimer = null;
+  let statusFadeTimer = null;
+  let currentStatusType = "info";
+  let statusSeq = 0;
+  let lastToastTimestamp = 0;
+
+  // 実行中の排他ジョブの表示状態（null なら実行中ジョブなし）。
+  // ジョブ実行中は #statusMessage を右下進捗カードとして占有し、他の updateStatus では上書きしない
+  let activeJobUi = null;
+
+  // モバイル表示時の下部余白（--floating-notice-offset）を通知ドックの実測高さに合わせる制御。
+  // 通知が出ていないときは 0px とし、表示中だけ最下部 UI が重ならない余白を動的に確保する
+  const MOBILE_NOTICE_MAX_WIDTH = 768;
+  // .section の margin-bottom(10px) - 通知下余白(12px) = -2px なので、+16px で隙間約 14px を確保する
+  const MOBILE_NOTICE_EXTRA_GAP_PX = 16;
+  let noticeOffsetRafId = null;
+  let lastAppliedNoticeOffset = "";
+
+  /**
+   * 通知ドック（#floatingNotifications）の現在の占有高さを測り、
+   * CSS 変数 --floating-notice-offset に反映する（モバイル幅のときのみ有効）
+   */
+  function syncFloatingNoticeOffset() {
+    noticeOffsetRafId = null;
+    const rootStyle = document.documentElement && document.documentElement.style;
+    if (!rootStyle) return;
+
+    let nextValue = "0px";
+    if (window.innerWidth <= MOBILE_NOTICE_MAX_WIDTH) {
+      const dock = document.getElementById("floatingNotifications");
+      const toastContainer = document.getElementById("toastContainer");
+      const statusMessage = document.getElementById("statusMessage");
+      if (dock) {
+        const dockRect = dock.getBoundingClientRect();
+        let visibleTop = null;
+
+        // 表示中（フェードアウト開始済みは除く）のトーストの上端を確認する
+        if (toastContainer) {
+          const toasts = toastContainer.querySelectorAll(".toast:not(.is-hiding)");
+          for (let i = 0; i < toasts.length; i++) {
+            const rect = toasts[i].getBoundingClientRect();
+            if (rect.height > 0 && (visibleTop === null || rect.top < visibleTop)) {
+              visibleTop = rect.top;
+            }
+          }
+        }
+
+        // 表示中（フェードアウト開始済みは除く）のステータス／進捗カードの上端を確認する
+        if (
+          statusMessage &&
+          statusMessage.classList.contains("is-visible") &&
+          !statusMessage.classList.contains("is-hiding")
+        ) {
+          const statusRect = statusMessage.getBoundingClientRect();
+          if (
+            statusRect.height > 0 &&
+            (visibleTop === null || statusRect.top < visibleTop)
+          ) {
+            visibleTop = statusRect.top;
+          }
+        }
+
+        if (visibleTop !== null) {
+          const occupiedHeight = Math.max(0, Math.ceil(dockRect.bottom - visibleTop));
+          if (occupiedHeight > 0) {
+            const maxOffset = Math.max(
+              160,
+              Math.round((window.innerHeight || 640) * 0.6),
+            );
+            const offsetPx = Math.min(
+              occupiedHeight + MOBILE_NOTICE_EXTRA_GAP_PX,
+              maxOffset,
+            );
+            nextValue = offsetPx + "px";
+          }
+        }
+      }
+    }
+
+    if (nextValue !== lastAppliedNoticeOffset) {
+      lastAppliedNoticeOffset = nextValue;
+      rootStyle.setProperty("--floating-notice-offset", nextValue);
+    }
+  }
+
+  /** 次フレームで通知ドックの高さ再計測を予約する（同一フレーム内の連続呼び出しをまとめる） */
+  function scheduleFloatingNoticeOffsetSync() {
+    if (noticeOffsetRafId !== null) return;
+    if (typeof window.requestAnimationFrame === "function") {
+      noticeOffsetRafId = window.requestAnimationFrame(syncFloatingNoticeOffset);
+    } else {
+      syncFloatingNoticeOffset();
+    }
+  }
+
+  /**
+   * 画面下部フローティングのステータス表示（#statusMessage）を閉じる
+   * 排他ジョブの実行中は進捗カードを消さないよう何もしない（ジョブ側は finish で閉じる）
+   * @param {boolean} [immediate=false] - true ならフェードなしで即時非表示
+   */
+  window.hideStatusMessage = function (immediate) {
+    if (activeJobUi) return;
+    hideStatusMessageInternal(immediate);
+  };
+
+  /**
+   * #statusMessage を閉じる内部実装（排他ジョブの終了処理からも使う）
+   * @param {boolean} [immediate=false]
+   */
+  function hideStatusMessageInternal(immediate) {
+    if (statusAutoHideTimer) {
+      clearTimeout(statusAutoHideTimer);
+      statusAutoHideTimer = null;
+    }
+    if (statusFadeTimer) {
+      clearTimeout(statusFadeTimer);
+      statusFadeTimer = null;
+    }
+    const statusMessage = document.getElementById("statusMessage");
+    if (!statusMessage) return;
+    if (immediate || !statusMessage.classList.contains("is-visible")) {
+      statusMessage.classList.remove("is-visible", "is-hiding");
+      scheduleFloatingNoticeOffsetSync();
+      return;
+    }
+    statusMessage.classList.add("is-hiding");
+    scheduleFloatingNoticeOffsetSync();
+    statusFadeTimer = setTimeout(function () {
+      statusFadeTimer = null;
+      statusMessage.classList.remove("is-visible", "is-hiding");
+      scheduleFloatingNoticeOffsetSync();
+    }, 250);
+  }
+
+  /**
+   * トースト通知を表示する
+   * 同じ画面下部フローティング領域に表示される非処理中ステータス（#statusMessage）がある場合は、
+   * 同一完了・エラー通知の 2 重表示を防ぐため自動で閉じる。
+   * @param {string} type - 'success' | 'error' | 'info' | 'warning'
+   * @param {string} title - タイトル
+   * @param {string} message - メッセージ本文
+   * @param {number} duration - 表示時間（ミリ秒）
+   * @param {object} [destination] - 結果のある場所（html_js_main の openNoticeDestination に渡す）。
+   *   指定すると「結果を見る」ボタンが付き、カードのどこを押してもその場所へ移動する
+   * @param {string} [destination.label="結果を見る"] - ボタンの文言
+   */
+  window.showToast = function (type, title, message, duration = 5000, destination) {
+    const toastContainer = document.getElementById("toastContainer");
+    if (!toastContainer) return;
+    lastToastTimestamp = Date.now();
+    if (currentStatusType !== "processing") {
+      window.hideStatusMessage(true);
+    }
+    const validTypes = { success: true, error: true, info: true, warning: true };
+    const safeType = validTypes[type] ? type : "info";
+    const toast = document.createElement("div");
+    toast.className = `toast ${safeType}`;
+    let iconClass = "fas fa-info-circle";
+    if (safeType === "success") iconClass = "fas fa-check-circle";
+    if (safeType === "error") iconClass = "fas fa-exclamation-circle";
+    if (safeType === "warning") iconClass = "fas fa-exclamation-triangle";
+    toast.innerHTML = `
+      <div class="toast-icon"><i class="${iconClass}"></i></div>
+      <div class="toast-content">
+        <div class="toast-title">${window.escapeHtml(title)}</div>
+        <div class="toast-message">${window.escapeHtml(message)}</div>
+        ${destination ? buildToastLinkHtml(destination) : ""}
+      </div>
+      <button type="button" class="close-toast" aria-label="閉じる">×</button>`;
+    toastContainer.appendChild(toast);
+    scheduleFloatingNoticeOffsetSync();
+
+    let hideTimer = null;
+    let removeTimer = null;
+    const clearTimers = () => {
+      clearTimeout(hideTimer);
+      clearTimeout(removeTimer);
+    };
+    const startHideTimer = () => {
+      clearTimers();
+      toast.classList.remove("is-hiding");
+      toast.style.opacity = "";
+      hideTimer = setTimeout(() => {
+        toast.classList.add("is-hiding");
+        toast.style.opacity = "0";
+        scheduleFloatingNoticeOffsetSync();
+        removeTimer = setTimeout(() => {
+          toast.remove();
+          scheduleFloatingNoticeOffsetSync();
+        }, 300);
+      }, duration);
+    };
+    const closeToast = () => {
+      clearTimers();
+      toast.remove();
+      scheduleFloatingNoticeOffsetSync();
+    };
+    startHideTimer();
+
+    toast.querySelector(".close-toast").addEventListener("click", (event) => {
+      // カード全体のクリック（結果への移動）まで伝えない
+      event.stopPropagation();
+      closeToast();
+    });
+
+    if (destination) {
+      toast.classList.add("is-link");
+      // ボタンのクリックもここへ伝わるので、カード側だけで受ける
+      toast.addEventListener("click", (event) => {
+        // 本文をドラッグで選んだときも click が届くので、選択が残っていれば移動しない（ボタンを押したときは移動する）
+        const isOnButton = !!event.target.closest(".toast-link-btn");
+        const selection = window.getSelection();
+        if (
+          !isOnButton &&
+          selection &&
+          !selection.isCollapsed &&
+          toast.contains(selection.anchorNode)
+        ) {
+          return;
+        }
+        if (window.openNoticeDestination(destination)) {
+          closeToast();
+          return;
+        }
+        // 入力中・確認中のモーダルがあるときは移動しない。閉じてから押し直せるよう、表示時間を数え直す
+        const note = toast.querySelector(".toast-link-note");
+        if (note) note.textContent = "開いている画面を閉じてから、もう一度押してください。";
+        startHideTimer();
+        scheduleFloatingNoticeOffsetSync();
+      });
+    }
+  };
+
+  /** 完了通知の「結果を見る」ボタンと、移動できないときの案内欄の HTML */
+  function buildToastLinkHtml(destination) {
+    return `
+        <button type="button" class="btn btn-text btn-sm toast-link-btn">
+          ${window.escapeHtml(destination.label || "結果を見る")}
+          <i class="fas fa-arrow-right" aria-hidden="true"></i>
+        </button>
+        <div class="toast-link-note"></div>`;
+  }
+
+  /**
+   * 画面下部フローティングのステータス表示を更新する
+   * - processing: 実行中カードとして常時表示（自動消滅しない・閉じるボタンなし）
+   * - info / success: 自動フェードアウト（4〜5 秒）＋手動クローズ可
+   * - warning / error: 手動クローズ可（自動消滅しない）
+   * - 直前にトースト通知が表示されている場合は、非処理中ステータスの 2 重表示を抑止する
+   * - 排他ジョブの実行中は右下進捗カードを上書きしない（完了・エラーはトーストで通知される）
+   * @param {string} message - 表示メッセージ
+   * @param {string} type - 'info' | 'success' | 'error' | 'processing' | 'warning'
+   * @param {object} [opts]
+   * @param {boolean} [opts.alongsideToast=false] - true なら直前のトーストがあっても抑止せず、並べて表示する
+   *   （トーストと違う内容を伝えるときだけ使う。トーストより後に呼ぶこと。先に呼ぶと showToast が閉じる）
+   * @returns {boolean} 表示を更新したら true（ジョブ実行中や直前のトーストで抑止したときは false）
+   */
+  window.updateStatus = function (message, type = "info", opts) {
+    const statusMessage = document.getElementById("statusMessage");
+    if (!statusMessage) return false;
+    if (activeJobUi) return false;
+    if (statusAutoHideTimer) {
+      clearTimeout(statusAutoHideTimer);
+      statusAutoHideTimer = null;
+    }
+    if (statusFadeTimer) {
+      clearTimeout(statusFadeTimer);
+      statusFadeTimer = null;
+    }
+
+    const validTypes = {
+      info: true,
+      success: true,
+      error: true,
+      processing: true,
+      warning: true,
+    };
+    const safeType = validTypes[type] ? type : "info";
+    statusSeq++;
+    currentStatusType = safeType;
+
+    // すでに同タイミングでトーストが表示済みのときは非処理中ステータスの 2 重表示を避ける
+    if (
+      safeType !== "processing" &&
+      !(opts && opts.alongsideToast) &&
+      Date.now() - lastToastTimestamp < 250
+    ) {
+      statusMessage.className = "status-message " + safeType;
+      return false;
+    }
+
+    let iconClass = "fas fa-info-circle";
+    let labelText = "ステータス";
+    if (safeType === "success") {
+      iconClass = "fas fa-check-circle";
+      labelText = "完了";
+    } else if (safeType === "error") {
+      iconClass = "fas fa-exclamation-circle";
+      labelText = "エラー";
+    } else if (safeType === "processing") {
+      iconClass = "fas fa-spinner fa-spin";
+      labelText = "実行中";
+    } else if (safeType === "warning") {
+      iconClass = "fas fa-exclamation-triangle";
+      labelText = "注意";
+    }
+
+    const closeBtnHtml =
+      safeType === "processing"
+        ? ""
+        : '<button type="button" class="close-status" aria-label="閉じる">×</button>';
+
+    statusMessage.className = "status-message " + safeType + " is-visible";
+    statusMessage.innerHTML = `
+      <div class="status-icon"><i class="${iconClass}" aria-hidden="true"></i></div>
+      <div class="status-content">
+        <div class="status-label">${labelText}</div>
+        <div class="status-text">${window.escapeHtml(message)}</div>
+      </div>
+      ${closeBtnHtml}`;
+
+    const closeBtn = statusMessage.querySelector(".close-status");
+    if (closeBtn) {
+      closeBtn.addEventListener("click", function () {
+        window.hideStatusMessage(true);
+      });
+    }
+
+    if (safeType === "info" || safeType === "success") {
+      const duration = safeType === "info" ? 4000 : 5000;
+      statusAutoHideTimer = setTimeout(function () {
+        statusAutoHideTimer = null;
+        window.hideStatusMessage(false);
+      }, duration);
+    }
+    scheduleFloatingNoticeOffsetSync();
+    return true;
+  };
+
+  /**
+   * 汎用エラーハンドラ（通信失敗・サーバー例外をステータスとトーストに表示する）
+   * @param {any} error - エラーオブジェクト
+   * @param {string} operationName - 処理名
+   */
+  window.handleFailure = function (error, operationName = "処理") {
+    console.error(`${operationName} Failure Handler Error:`, error);
+    let errorMessage = `サーバーとの通信に失敗しました (${operationName}中)。`;
+    if (error && error.message) {
+      errorMessage = `${operationName}中にエラーが発生しました: ${error.message}`;
+    } else if (typeof error === "string") {
+      errorMessage = error;
+    }
+    if (errorMessage.toLowerCase().includes("timeout")) {
+      errorMessage +=
+        " ネットワーク接続を確認するか、時間をおいて再度お試しください。";
+    } else if (
+      errorMessage.toLowerCase().includes("script_runtime_error") ||
+      errorMessage.toLowerCase().includes("exception")
+    ) {
+      errorMessage +=
+        " サーバー側で問題が発生した可能性があります。GASのログを確認してください。";
+    }
+    window.updateStatus(`${operationName}エラー: ${errorMessage}`, "error");
+    window.showToast("error", `${operationName}エラー`, errorMessage);
+  };
+
+  // ============================================================
+  // 排他ジョブ（右下進捗カード・待機案内・誤離脱防止）
+  // ============================================================
+
+  // 排他状態の純粋ロジック（html_js_lib_core の createExclusiveJobManager）。
+  // lib が読み込めなかった場合でも画面全体が止まらないよう、使う時点で遅延生成する
+  let exclusiveJobManager = null;
+  function getExclusiveJobManager() {
+    if (
+      !exclusiveJobManager &&
+      typeof window.createExclusiveJobManager === "function"
+    ) {
+      exclusiveJobManager = window.createExclusiveJobManager();
+    }
+    return exclusiveJobManager;
+  }
+
+  const DEFAULT_JOB_CANCEL_NOTE =
+    "中断を受け付けました。現在のバッチ完了後に停止します...";
+
+  /** 排他ジョブ実行中のタブ閉じ・リロードを確認する（ジョブ終了時に解除する） */
+  function handleJobBeforeUnload(event) {
+    event.preventDefault();
+    event.returnValue = "";
+    return "";
+  }
+
+  /** 経過時間を秒数から表示文字列にする（lib 未読込時の簡易フォールバック付き） */
+  function formatJobElapsed(seconds) {
+    if (typeof window.formatElapsedSeconds === "function") {
+      return window.formatElapsedSeconds(seconds);
+    }
+    return Math.max(0, Math.floor(seconds || 0)) + "秒";
+  }
+
+  /** 進捗率を 0〜100 に丸める（lib 未読込時の簡易フォールバック付き） */
+  function normalizeJobPercent(value) {
+    if (typeof window.normalizeProgressPercent === "function") {
+      return window.normalizeProgressPercent(value);
+    }
+    const num = Number(value);
+    if (value === null || value === undefined || value === "" || !isFinite(num)) {
+      return null;
+    }
+    return Math.min(100, Math.max(0, Math.round(num)));
+  }
+
+  /** 進捗カードの子要素を data-role で取り出す */
+  function getJobCardPart(role) {
+    const statusMessage = document.getElementById("statusMessage");
+    return statusMessage
+      ? statusMessage.querySelector('[data-role="' + role + '"]')
+      : null;
+  }
+
+  /** 進捗カードの経過時間バッジだけを更新する（1 秒ごとのタイマーから呼ぶ） */
+  function renderJobElapsed() {
+    if (!activeJobUi) return;
+    const el = getJobCardPart("elapsed");
+    if (!el) return;
+    const seconds = Math.floor((Date.now() - activeJobUi.startedAt) / 1000);
+    el.textContent = "経過 " + formatJobElapsed(seconds);
+  }
+
+  /** 進捗カードの文言・進捗バー・注記・中断ボタンを現在の状態へ合わせる */
+  function renderJobCardParts() {
+    if (!activeJobUi) return;
+    const state = activeJobUi;
+    const labelEl = getJobCardPart("label");
+    if (labelEl) labelEl.textContent = state.label;
+    const textEl = getJobCardPart("text");
+    if (textEl) textEl.textContent = state.status || state.label + "を実行中...";
+
+    const progressEl = getJobCardPart("progress");
+    const fillEl = getJobCardPart("fill");
+    const percentEl = getJobCardPart("percent");
+    if (progressEl) {
+      if (state.percent === null) {
+        progressEl.style.display = "none";
+        progressEl.removeAttribute("aria-valuenow");
+      } else {
+        progressEl.style.display = "flex";
+        progressEl.setAttribute("aria-valuenow", String(state.percent));
+        if (fillEl) fillEl.style.width = state.percent + "%";
+        if (percentEl) percentEl.textContent = state.percent + "%";
+      }
+    }
+
+    const noteEl = getJobCardPart("note");
+    if (noteEl) {
+      noteEl.textContent = state.note || "";
+      noteEl.style.display = state.note ? "block" : "none";
+    }
+
+    const actionsEl = getJobCardPart("actions");
+    const cancelBtn = getJobCardPart("cancel");
+    const showCancel = state.cancellable && typeof state.onCancel === "function";
+    if (actionsEl) actionsEl.style.display = showCancel ? "flex" : "none";
+    if (cancelBtn) {
+      cancelBtn.disabled = state.cancelRequested;
+      const cancelLabel = cancelBtn.querySelector("span");
+      if (cancelLabel) {
+        cancelLabel.textContent = state.cancelRequested
+          ? "中断を受付済み"
+          : state.cancelLabel;
+      }
+    }
+    scheduleFloatingNoticeOffsetSync();
+  }
+
+  /** 排他ジョブ開始時に #statusMessage を進捗カードの構造で描き直す */
+  function renderJobCardFrame() {
+    const statusMessage = document.getElementById("statusMessage");
+    if (!statusMessage || !activeJobUi) return;
+    if (statusAutoHideTimer) {
+      clearTimeout(statusAutoHideTimer);
+      statusAutoHideTimer = null;
+    }
+    if (statusFadeTimer) {
+      clearTimeout(statusFadeTimer);
+      statusFadeTimer = null;
+    }
+    // 古い非ジョブ呼び出しの「処理中表示の自動クローズ」がカードを閉じないよう連番を進める
+    statusSeq++;
+    currentStatusType = "processing";
+    statusMessage.className = "status-message processing is-job is-visible";
+    statusMessage.innerHTML = `
+      <div class="status-icon"><i class="fas fa-spinner fa-spin" aria-hidden="true"></i></div>
+      <div class="status-content">
+        <div class="status-job-head">
+          <span class="status-label" data-role="label"></span>
+          <span class="status-elapsed" data-role="elapsed" aria-hidden="true">経過 0秒</span>
+        </div>
+        <div class="status-text" data-role="text"></div>
+        <div
+          class="status-progress"
+          data-role="progress"
+          role="progressbar"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-label="進捗"
+        >
+          <div class="status-progress-track"><div class="status-progress-fill" data-role="fill"></div></div>
+          <span class="status-progress-percent" data-role="percent">0%</span>
+        </div>
+        <div class="status-note" data-role="note"></div>
+        <div class="status-job-actions" data-role="actions">
+          <button type="button" class="btn btn-outline btn-sm status-cancel-btn" data-role="cancel">
+            <i class="fas fa-stop-circle" aria-hidden="true"></i>
+            <span>中断</span>
+          </button>
+        </div>
+      </div>`;
+    const cancelBtn = getJobCardPart("cancel");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", function () {
+        requestActiveJobCancel();
+      });
+    }
+    renderJobCardParts();
+    renderJobElapsed();
+  }
+
+  /** 進捗カードの「中断」ボタン押下時の処理 */
+  function requestActiveJobCancel() {
+    const state = activeJobUi;
+    if (!state || state.cancelRequested || typeof state.onCancel !== "function") {
+      return;
+    }
+    state.cancelRequested = true;
+    state.note = state.cancelNote || DEFAULT_JOB_CANCEL_NOTE;
+    renderJobCardParts();
+    try {
+      state.onCancel();
+    } catch (err) {
+      console.error("中断処理でエラー:", err);
+    }
+  }
+
+  /**
+   * 排他ジョブを開始する（アプリ全体で同時 1 件）
+   *
+   * 実行中の排他ジョブがあれば実行せず、右下に「現在『〇〇』を実行中です…」の待機案内トーストを出して null を返す。
+   * 取得できたら右下進捗カードを表示し、ジョブ操作用のハンドルを返す。完了・エラー・中断時は必ず finish() を呼ぶ。
+   * 多段階処理では 1 つのハンドルを callServer / callServerInChunks の opts.job に渡して、ロックを途切れさせずに連鎖させる。
+   *
+   * @param {object} spec
+   * @param {string} spec.key - ジョブ識別キー
+   * @param {string} spec.label - 待機案内・進捗カードに出す処理名
+   * @param {string} [spec.status] - 初期ステータス文言
+   * @param {number|null} [spec.percent] - 初期進捗率（省略時は進捗バーを出さない）
+   * @param {string} [spec.note] - 補足注記
+   * @param {boolean} [spec.cancellable=false] - 中断ボタンを出すか（onCancel も必要）
+   * @param {function(): void} [spec.onCancel] - 中断ボタン押下時の処理
+   * @param {string} [spec.cancelLabel="中断"] - 中断ボタンの文言
+   * @param {string} [spec.cancelNote] - 中断受付後の注記
+   * @returns {{
+   *   id: number, key: string, label: string,
+   *   update: function(object): void,
+   *   finish: function(object=): void,
+   *   isCancelRequested: function(): boolean,
+   *   isActive: function(): boolean
+   * }|null}
+   */
+  window.beginExclusiveJob = function (spec) {
+    const s = spec || {};
+    const label = String(s.label || s.key || "処理");
+    const manager = getExclusiveJobManager();
+    let jobId = 0;
+    if (manager) {
+      const result = manager.begin({ key: s.key, label: label });
+      if (!result.ok) {
+        if (result.shouldNotify) {
+          window.showToast("info", "別の処理を実行中です", result.message);
+        }
+        return null;
+      }
+      jobId = result.job.id;
+    } else if (activeJobUi) {
+      // lib 未読込時の最低限の排他（待機案内のスロットリングは無し）
+      window.showToast(
+        "info",
+        "別の処理を実行中です",
+        "現在「" + activeJobUi.label + "」を実行中です。完了または中断までしばらくお待ちください。",
+      );
+      return null;
+    }
+
+    const state = {
+      id: jobId,
+      key: String(s.key || ""),
+      label: label,
+      status: s.status || "",
+      percent: normalizeJobPercent(s.percent),
+      note: s.note || "",
+      cancellable: !!s.cancellable,
+      onCancel: typeof s.onCancel === "function" ? s.onCancel : null,
+      cancelLabel: s.cancelLabel || "中断",
+      cancelNote: s.cancelNote || "",
+      cancelRequested: false,
+      startedAt: Date.now(),
+      timer: null,
+    };
+    activeJobUi = state;
+    state.timer = setInterval(renderJobElapsed, 1000);
+    window.addEventListener("beforeunload", handleJobBeforeUnload);
+    renderJobCardFrame();
+
+    let finished = false;
+    const handle = {
+      id: state.id,
+      key: state.key,
+      label: state.label,
+      /**
+       * 進捗カードの表示を更新する（指定したキーだけ反映）
+       * @param {object} patch - status / percent（null で進捗バーを隠す）/ note / cancellable / onCancel / label / cancelLabel / cancelNote
+       */
+      update: function (patch) {
+        if (finished || activeJobUi !== state) return;
+        const p = patch || {};
+        if (p.label !== undefined) state.label = String(p.label || state.label);
+        if (p.status !== undefined) state.status = String(p.status || "");
+        if (p.percent !== undefined) state.percent = normalizeJobPercent(p.percent);
+        if (p.note !== undefined) state.note = String(p.note || "");
+        if (p.cancellable !== undefined) state.cancellable = !!p.cancellable;
+        if (p.onCancel !== undefined) {
+          state.onCancel = typeof p.onCancel === "function" ? p.onCancel : null;
+        }
+        if (p.cancelLabel !== undefined) state.cancelLabel = p.cancelLabel || "中断";
+        if (p.cancelNote !== undefined) state.cancelNote = p.cancelNote || "";
+        renderJobCardParts();
+      },
+      /**
+       * ジョブを終了し、排他ロック・経過時間タイマー・誤離脱防止を解除する（2 回目以降は何もしない）
+       * @param {object} [opts]
+       * @param {string} [opts.type="silent"] - "silent" なら通知しない。"success" | "warning" | "error" | "info" ならトーストを出す
+       * @param {string} [opts.title] - トーストの見出し（省略時はジョブ名）
+       * @param {string} [opts.message] - トーストの本文（省略時は通知しない）
+       * @param {number} [opts.duration] - トーストの表示時間（ミリ秒）
+       */
+      finish: function (opts) {
+        if (finished) return;
+        finished = true;
+        const o = opts || {};
+        if (manager) manager.finish(state.id);
+        if (state.timer) clearInterval(state.timer);
+        state.timer = null;
+        window.removeEventListener("beforeunload", handleJobBeforeUnload);
+        if (activeJobUi === state) {
+          activeJobUi = null;
+          hideStatusMessageInternal(false);
+        }
+        const type = o.type || "silent";
+        if (type !== "silent" && o.message) {
+          window.showToast(type, o.title || state.label, o.message, o.duration);
+        }
+      },
+      isCancelRequested: function () {
+        return state.cancelRequested;
+      },
+      isActive: function () {
+        return !finished;
+      },
+    };
+    return handle;
+  };
+
+  /**
+   * 排他ジョブが実行中か
+   * @returns {boolean}
+   */
+  window.isExclusiveJobRunning = function () {
+    return activeJobUi !== null;
+  };
+
+  /**
+   * 排他ジョブ実行中なら待機案内トーストを出して true を返す（ジョブは開始しない）。
+   * 確認モーダルの送信時に先に呼び、待たされる場合はモーダルを閉じずに入力内容を残すために使う
+   * @returns {boolean} 実行中で案内を出したら true
+   */
+  window.notifyIfExclusiveJobBusy = function () {
+    if (!activeJobUi) return false;
+    const message =
+      typeof window.buildExclusiveJobBusyMessage === "function"
+        ? window.buildExclusiveJobBusyMessage(activeJobUi.label)
+        : "現在「" + activeJobUi.label + "」を実行中です。完了または中断までしばらくお待ちください。";
+    window.showToast("info", "別の処理を実行中です", message);
+    return true;
+  };
+  // 実行中の参照系サーバー呼び出しキー（同一 lockKey の連打による多重送信を防止）
+  const inFlightCalls = new Set();
+
+  /** ジョブハンドルとして使えるオブジェクトか */
+  function isJobHandle(job) {
+    return !!(job && typeof job.update === "function" && typeof job.finish === "function");
+  }
+
+  /**
+   * サーバー関数呼び出しの内部実装（callServer と callServerInChunks で共有）
+   * @param {string} fnName
+   * @param {object|undefined} params
+   * @param {object} opts
+   * @returns {boolean} サーバーへ送信したら true（排他待機・連打抑止で送らなかったら false）
+   */
+  function invokeServerFunction(fnName, params, opts) {
+    const o = opts || {};
+    const operation = o.operation || "処理";
+    const parentJob = isJobHandle(o.job) ? o.job : null;
+    let ownJob = null;
+    let lockKey = "";
+
+    if (!parentJob && o.exclusive) {
+      ownJob = window.beginExclusiveJob({
+        key: o.lockKey || fnName,
+        label: o.jobLabel || operation,
+        status: o.status || operation + "を実行中...",
+      });
+      if (!ownJob) return false;
+    } else if (!parentJob) {
+      lockKey = o.lockKey || "";
+      if (lockKey && inFlightCalls.has(lockKey)) return false;
+      if (lockKey) inFlightCalls.add(lockKey);
+    }
+
+    // 応答時は onSuccess / onError より先に解放する（コールバック内で次の排他処理を始められるように）
+    let released = false;
+    const release = function () {
+      if (released) return;
+      released = true;
+      if (lockKey) inFlightCalls.delete(lockKey);
+      if (ownJob) ownJob.finish({ type: "silent" });
+    };
+
+    let myStatusSeq = 0;
+    if (parentJob) {
+      if (o.status) parentJob.update({ status: o.status });
+    } else if (!ownJob && o.status) {
+      if (window.updateStatus(o.status, "processing")) myStatusSeq = statusSeq;
+    }
+
+    // onSuccess 側で新しいステータスへ更新せず終了した場合、処理中表示が張り付かないよう自動で閉じる
+    const closeOwnProcessingStatus = function () {
+      if (
+        myStatusSeq > 0 &&
+        statusSeq === myStatusSeq &&
+        currentStatusType === "processing"
+      ) {
+        window.hideStatusMessage(false);
+      }
+    };
+
+    try {
+      // 実行開始が確定してから画面を「実行中」の状態へ切り替える（排他待機で弾かれたときに画面を壊さない）
+      if (typeof o.onStart === "function") o.onStart();
+
+      const runner = google.script.run
+        .withSuccessHandler(function (response) {
+          release();
+          if (o.raw || (response && response.success)) {
+            if (o.onSuccess) {
+              try {
+                o.onSuccess(response);
+              } catch (cbErr) {
+                console.error(operation + "の結果反映中にエラー:", cbErr);
+                const cbMsg =
+                  cbErr && cbErr.message
+                    ? cbErr.message
+                    : "画面の更新中に予期せぬエラーが発生しました。";
+                if (!o.quiet) {
+                  window.updateStatus(
+                    operation + "の反映エラー: " + cbMsg,
+                    "error",
+                  );
+                  window.showToast("error", operation + "の反映エラー", cbMsg);
+                }
+                if (o.onError) o.onError(cbMsg, response);
+                return;
+              }
+            }
+            closeOwnProcessingStatus();
+            return;
+          }
+          const message =
+            response && response.message
+              ? response.message
+              : "サーバーから予期せぬ応答がありました。";
+          if (o.quiet) {
+            console.error(operation + "エラー:", message);
+            closeOwnProcessingStatus();
+          } else {
+            window.updateStatus(operation + "エラー: " + message, "error");
+            window.showToast("error", operation + "エラー", message);
+          }
+          if (o.onError) o.onError(message, response);
+        })
+        .withFailureHandler(function (error) {
+          release();
+          if (o.quiet) {
+            closeOwnProcessingStatus();
+            console.error(operation + "エラー:", error);
+          } else {
+            window.handleFailure(error, operation);
+          }
+          if (o.onError) {
+            o.onError(error && error.message ? error.message : String(error));
+          }
+        });
+      if (params === undefined) {
+        runner[fnName]();
+      } else {
+        runner[fnName](params);
+      }
+    } catch (syncError) {
+      release();
+      if (o.quiet) {
+        closeOwnProcessingStatus();
+        console.error(operation + "エラー:", syncError);
+      } else {
+        window.handleFailure(syncError, operation);
+      }
+      if (o.onError) {
+        o.onError(
+          syncError && syncError.message ? syncError.message : String(syncError),
+        );
+      }
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * サーバー関数を呼ぶ共通ヘルパー（成功・失敗ハンドラと実行中表示の定型処理をまとめたもの）
+   *
+   * - exclusive: true の処理は排他ジョブとして実行する（アプリ全体で同時 1 件）。
+   *   別の排他ジョブが実行中なら送信せず待機案内トーストを出して false を返す。右下進捗カードに status と経過時間を出す
+   * - job を渡すと、新たに排他ロックを取らず親ジョブの配下で実行する（status は親ジョブのカードに反映。親ジョブの finish は呼び出し側の責任）
+   * - それ以外（参照系）は lockKey が同じ処理の連打だけを抑止する
+   * - サーバーが { success: false, message } を返したら、ステータスバーとトーストにエラーを出す
+   * - 通信失敗・サーバー例外は handleFailure で表示する
+   * - 自前の排他ジョブは onSuccess / onError を呼ぶ前に解放する（コールバックから次の排他処理を開始できる）
+   *
+   * @param {string} fnName - サーバー関数名（tools/check.mjs が存在を検査する。文字列リテラルで書くこと）
+   * @param {object|undefined} params - サーバー関数に渡す引数（引数なしの関数では undefined）
+   * @param {object} opts
+   * @param {string} opts.operation - 処理名（エラー表示の「〇〇エラー」、排他ジョブ名に使う）
+   * @param {boolean} [opts.exclusive=false] - 排他ジョブとして実行するか（書き込み・重い API 処理は true）
+   * @param {object} [opts.job] - 親の排他ジョブハンドル（beginExclusiveJob の戻り値）
+   * @param {string} [opts.jobLabel] - 排他ジョブ名（省略時は operation）
+   * @param {string} [opts.status] - 実行中にステータス（進捗カード）へ出す文言
+   * @param {string} [opts.lockKey] - 排他ジョブのキー、または参照系の連打抑止キー（省略時は制限しない）
+   * @param {boolean} [opts.raw] - true なら戻り値を { success } として判定せず onSuccess に渡す
+   *   （loadSettings など値を直接返す関数用）
+   * @param {boolean} [opts.quiet] - true ならエラーを画面に出さずコンソールにだけ記録する
+   * @param {function(): void} [opts.onStart] - 送信が確定した直後（排他待機で弾かれたときは呼ばれない）に画面を実行中状態へ切り替える処理
+   * @param {function(object): void} [opts.onSuccess] - 成功時（success: true、または raw）の処理
+   * @param {function(string, object=): void} [opts.onError] - 失敗時の後始末（表示は済んでいる）
+   * @returns {boolean} 送信したら true
+   */
+  window.callServer = function (fnName, params, opts) {
+    return invokeServerFunction(fnName, params, opts);
+  };
+
+  /**
+   * 対象配列をチャンク分割してサーバー関数へ逐次送信する共通ヘルパー（GAS 6 分制限対策）
+   *
+   * - 並列送信せず 1 バッチずつ逐次実行し、バッチ間に delayMs（既定 350ms）のクールダウンを挟む（NCBI レート制限・ドキュメントロック競合を防止）
+   * - 進捗・中断操作は右下進捗カード（排他ジョブ）に表示する。opts.job が無ければ自前の排他ジョブを取得し、終了時に解放する
+   * - エラー発生時は最初のエラーで即座に後続チャンクを停止し、トースト通知を 1 回だけ出す
+   * - 完了・中断・エラーのいずれでも、完了済みバッチの部分結果を onComplete / onError へ渡す
+   * - 親ジョブ（opts.job）配下のときは、完了・中断の通知と finish は呼び出し側が行う（エラー通知だけはここで出す）
+   *
+   * @param {string} fnName - サーバー関数名（文字列リテラルで書くこと）
+   * @param {Array<any>} items - チャンク分割する対象配列
+   * @param {object} [opts]
+   * @param {number} [opts.chunkSize=100] - 1 バッチあたりの件数
+   * @param {number} [opts.delayMs=350] - バッチ間クールダウン（ミリ秒）
+   * @param {string} [opts.operation="一括処理"] - 処理名（排他ジョブ名・エラー通知用）
+   * @param {string} [opts.progressLabel] - 進捗文言の見出し（省略時は operation）
+   * @param {function(object): string} [opts.formatProgress] - 進捗文言を作る関数（runSequentialChunks の meta を受け取る。
+   *   省略時は「progressLabel: 処理中... 件数 (バッチ)」）
+   * @param {string} [opts.lockKey] - 排他ジョブのキー（省略時は "chunk:" + fnName）
+   * @param {object} [opts.job] - 親の排他ジョブハンドル
+   * @param {function(): void} [opts.onStart] - 実行開始が確定した直後の処理（排他待機で弾かれたときは呼ばれない）
+   * @param {function(Array<any>, object): object} [opts.buildParams] - 各チャンクの引数生成関数
+   * @param {function(object, object): void} [opts.onChunkSuccess] - 各バッチ成功時コールバック
+   * @param {function(string, object): void} [opts.onError] - エラー発生時コールバック（部分結果付き）
+   * @param {function(object): void} [opts.onComplete] - 終了時コールバック（正常・中断・エラー共通）
+   * @returns {{ requestCancel: function(): void, isCancelled: function(): boolean }|null} 排他待機で開始できなかったら null
+   */
+  window.callServerInChunks = function (fnName, items, opts) {
+    const o = opts || {};
+    const list = Array.isArray(items) ? items : [];
+    const operation = o.operation || "一括処理";
+    const progressLabel = o.progressLabel || operation;
+    const parentJob = isJobHandle(o.job) ? o.job : null;
+    const emptySummary = function (cancelled) {
+      return {
+        completedCount: 0,
+        totalCount: list.length,
+        completedBatches: 0,
+        totalBatches: 0,
+        cancelled: !!cancelled,
+        error: null,
+        responses: [],
+      };
+    };
+    const noopController = {
+      requestCancel: function () {},
+      isCancelled: function () {
+        return false;
+      },
+    };
+
+    if (list.length === 0) {
+      if (typeof o.onComplete === "function") o.onComplete(emptySummary(false));
+      return noopController;
+    }
+    // 親ジョブで既に中断が要求されていれば、バッチを 1 件も送らずに中断完了とする
+    if (parentJob && parentJob.isCancelRequested()) {
+      if (typeof o.onComplete === "function") o.onComplete(emptySummary(true));
+      return noopController;
+    }
+
+    let ownJob = null;
+    if (!parentJob) {
+      ownJob = window.beginExclusiveJob({
+        key: o.lockKey || "chunk:" + fnName,
+        label: operation,
+        status: progressLabel + ": 処理を開始しています...",
+        percent: 0,
+      });
+      if (!ownJob) return null;
+    }
+    const job = parentJob || ownJob;
+    let controller = null;
+    job.update({
+      percent: 0,
+      cancellable: true,
+      cancelLabel: "このバッチ完了後に中断",
+      onCancel: function () {
+        if (controller) controller.requestCancel();
+      },
+    });
+
+    const finishOwnJob = function () {
+      if (ownJob) ownJob.finish({ type: "silent" });
+    };
+
+    const updateProgressUI = function (meta) {
+      const status =
+        typeof o.formatProgress === "function"
+          ? o.formatProgress(meta)
+          : progressLabel +
+            ": " +
+            window.formatChunkProgressText(
+              meta.processedCount,
+              meta.totalCount,
+              meta.currentBatch,
+              meta.totalBatches,
+            );
+      job.update({
+        status: status,
+        percent: meta.percent,
+      });
+    };
+
+    try {
+      if (typeof o.onStart === "function") o.onStart();
+      controller = window.runSequentialChunks(list, {
+        chunkSize: o.chunkSize || 100,
+        delayMs: o.delayMs === undefined ? 350 : o.delayMs,
+        onProgress: updateProgressUI,
+        executeChunk: function (chunkItems, meta, callbacks) {
+          const params =
+            typeof o.buildParams === "function"
+              ? o.buildParams(chunkItems, meta)
+              : {
+                  items: chunkItems,
+                  batchIndex: meta.batchIndex,
+                  totalBatches: meta.totalBatches,
+                };
+          invokeServerFunction(fnName, params, {
+            operation: operation,
+            quiet: true,
+            job: job,
+            onSuccess: function (response) {
+              callbacks.resolve(response);
+            },
+            onError: function (message, response) {
+              callbacks.reject(message, response);
+            },
+          });
+        },
+        onChunkSuccess: o.onChunkSuccess,
+        onError: function (message, summary) {
+          finishOwnJob();
+          const suppressNotice =
+            typeof o.suppressErrorNotice === "function"
+              ? !!o.suppressErrorNotice(message, summary)
+              : false;
+          if (!suppressNotice) {
+            const partialNote =
+              summary.completedCount > 0
+                ? `（${summary.completedCount} / ${summary.totalCount} 件までは完了しています）`
+                : "";
+            window.updateStatus(
+              `${operation}エラー: ${message}${partialNote}`,
+              "error",
+            );
+            window.showToast(
+              "error",
+              `${operation}エラー`,
+              `${message}${partialNote}`,
+            );
+          }
+          if (typeof o.onError === "function") {
+            o.onError(message, summary);
+          }
+        },
+        onComplete: function (summary) {
+          try {
+            if (ownJob) {
+              finishOwnJob();
+              if (summary.cancelled) {
+                const cancelMsg = `${summary.completedCount} / ${summary.totalCount} 件まで処理したところで中断しました。`;
+                window.updateStatus(`${operation}を中断しました: ${cancelMsg}`, "warning");
+                window.showToast("warning", `${operation}を中断`, cancelMsg);
+              } else if (!summary.error) {
+                window.updateStatus(
+                  `${operation}が完了しました（${summary.completedCount} / ${summary.totalCount} 件）。`,
+                  "success",
+                );
+              }
+            } else if (parentJob) {
+              parentJob.update({ cancellable: false, onCancel: null });
+            }
+          } finally {
+            if (typeof o.onComplete === "function") {
+              o.onComplete(summary);
+            }
+          }
+        },
+      });
+    } catch (syncErr) {
+      finishOwnJob();
+      const msg =
+        syncErr && syncErr.message ? syncErr.message : String(syncErr);
+      window.updateStatus(`${operation}エラー: ${msg}`, "error");
+      window.showToast("error", `${operation}エラー`, msg);
+      return null;
+    }
+
+    return controller;
+  };
+
+  // 起動時に通知ドックの高さ変化と画面リサイズを監視し、モバイルの下部余白を自動追従させる
+  document.addEventListener("DOMContentLoaded", function () {
+    const toastContainer = document.getElementById("toastContainer");
+    const statusMessage = document.getElementById("statusMessage");
+    if (typeof ResizeObserver === "function") {
+      const observer = new ResizeObserver(scheduleFloatingNoticeOffsetSync);
+      if (toastContainer) observer.observe(toastContainer);
+      if (statusMessage) observer.observe(statusMessage);
+    }
+    window.addEventListener("resize", scheduleFloatingNoticeOffsetSync);
+    scheduleFloatingNoticeOffsetSync();
+  });
+  })();
+</script>

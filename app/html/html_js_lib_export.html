@@ -1,0 +1,754 @@
+<script>
+  // ============================================================
+  // html_js_lib_export.html
+  // 責務: DB シートの CSV / TSV / Excel (.xlsx) 出力（表データ構築・無圧縮 ZIP・OOXML の生成）
+  //
+  // - html_js_lib_* は DOM に一切依存しない純粋関数群。html_index.html で html_js_state・html_js_main より前に
+  //   core → papers → search → export の順に include する（読み込み時に他ファイルの関数は呼ばない）
+  // - tools/tests/harness.mjs の loadFrontendLib() が html_index.html の include 順で
+  //   軽量なモック window 上の vm に読み込み、単体テストする（DOM API を参照しないこと）
+  // - ファイル全体を IIFE で包み、非公開の定数・関数はファイル内に閉じる。
+  //   他ファイルから使うものだけを window.xxx に置く（字下げはファイル全体の IIFE の分は増やさない）
+  // ============================================================
+  (function () {
+
+  // ============================================================
+  // DB シートの CSV / Excel (.xlsx) 出力（外部ライブラリなし・ブラウザ内で生成）
+  //
+  // 注意（GAS / tools/check.mjs 対策）:
+  // - XML 宣言の "<" + "?" は "\x3c" で書く（include 経由のファイルにスクリプトレット記号を置かない）
+  // - 名前空間 URI はテンプレート文字列に入れず、通常の文字列定数で持つ
+  // ============================================================
+
+  /**
+   * DB シートの基本 10 列の出力定義（js_config.js の DB_COLUMNS と header・key を一致させる。tools/tests.mjs で検査）
+   * - type: "number"（数値として解釈できれば数値セル）/ "year"（4 桁年を数値セル）/ "text"
+   * - placeholder: 欠損プレースホルダーを空欄化するときに照合する window.appPlaceholders のキー
+   * - width / wrap: .xlsx の列幅（文字数）と折り返し
+   * @type {Array<{header: string, key: string, type: string, width: number, wrap?: boolean, placeholder?: string}>}
+   */
+  window.DB_EXPORT_BASE_COLUMNS = [
+    { header: "No.", key: "No", type: "number", width: 8 },
+    { header: "Title", key: "Title", type: "text", width: 45, wrap: true, placeholder: "TITLE" },
+    { header: "Abstract", key: "Abstract", type: "text", width: 65, wrap: true, placeholder: "ABSTRACT" },
+    { header: "Publication Year", key: "Publication Year", type: "year", width: 16, placeholder: "YEAR" },
+    { header: "Journal", key: "Journal", type: "text", width: 28, wrap: true, placeholder: "JOURNAL" },
+    { header: "Author", key: "Authors", type: "text", width: 32, wrap: true, placeholder: "AUTHORS" },
+    { header: "PubMed", key: "PubMed URL", type: "text", width: 36 },
+    { header: "PMC", key: "PMC URL", type: "text", width: 36 },
+    { header: "DOI", key: "DOI URL", type: "text", width: 36 },
+    { header: "Search Word", key: "SearchKeyword", type: "text", width: 26, wrap: true },
+  ];
+
+  /**
+   * 拡張列の出力定義（js_config.js の EXTRA_COLUMNS と header・key・並び順を一致させる）
+   * @type {Array<{header: string, key: string, type: string, width: number, wrap?: boolean}>}
+   */
+  window.DB_EXPORT_EXTRA_COLUMNS = [
+    { header: "PM_PubTypes", key: "PM_PubTypes", type: "text", width: 26 },
+    { header: "PM_RetractionStatus", key: "PM_RetractionStatus", type: "text", width: 20 },
+    { header: "PM_RetractionCheckedAt", key: "PM_RetractionCheckedAt", type: "text", width: 22 },
+    { header: "PM_AbstractJa", key: "PM_AbstractJa", type: "text", width: 65, wrap: true },
+  ];
+
+  /** Excel の 1 セルあたりの最大文字数 */
+  const XLSX_CELL_MAX_CHARS = 32767;
+  /** Excel のシート名の最大文字数 */
+  const XLSX_SHEET_NAME_MAX = 31;
+  /** 切り詰めたセルの末尾に付ける印 */
+  const XLSX_TRUNCATED_SUFFIX = " ... (truncated)";
+
+  /**
+   * 有効な Date かを判定する。
+   * instanceof は別 realm（テストの vm など）で作られた Date を弾くため、内部タグで見る。
+   * @param {*} value
+   * @returns {boolean}
+   */
+  function isValidDateValue(value) {
+    return Object.prototype.toString.call(value) === "[object Date]" && !isNaN(value.getTime());
+  }
+
+  /**
+   * Date をローカル日付の YYYYMMDD 文字列にする
+   * @param {Date} date
+   * @returns {string}
+   */
+  function formatExportDateStamp(date) {
+    const d = isValidDateValue(date) ? date : new Date();
+    const pad = function (n) {
+      return n < 10 ? "0" + n : String(n);
+    };
+    return String(d.getFullYear()) + pad(d.getMonth() + 1) + pad(d.getDate());
+  }
+
+  /**
+   * 文字列を UTF-16 のコード単位数で切り詰める（サロゲートペアを途中で分断しない）
+   * @param {string} str
+   * @param {number} maxLen
+   * @returns {string}
+   */
+  function sliceWithoutBrokenSurrogate(str, maxLen) {
+    if (str.length <= maxLen) return str;
+    let cut = str.slice(0, maxLen);
+    const last = cut.charCodeAt(cut.length - 1);
+    if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1);
+    return cut;
+  }
+
+  /**
+   * ダウンロード用のファイル名を作る（例: "Diabetes_DB_filtered_20261207.xlsx"）
+   * ファイル名に使えない文字（\ / : * ? " < > | と制御文字）と空白は "_" に置き換える。
+   * @param {string} sheetName - シート名
+   * @param {string} [suffix] - 付加語（"filtered" / "selected" など。空なら付けない）
+   * @param {string} ext - 拡張子（"csv" / "xlsx"。先頭の "." は不要）
+   * @param {Date} [date] - 日付（省略時は現在日時）
+   * @returns {string}
+   */
+  window.sanitizeExportFilename = function (sheetName, suffix, ext, date) {
+    let base = String(sheetName || "")
+      .trim()
+      .replace(/[\\/:*?"<>|\u0000-\u001F\u007F]+/g, "_")
+      .replace(/\s+/g, "_")
+      .replace(/_+/g, "_")
+      .replace(/^[._]+|[._]+$/g, "");
+    base = sliceWithoutBrokenSurrogate(base, 100);
+    if (!base) base = "pubmeet_database";
+    const suffixPart = String(suffix || "")
+      .trim()
+      .replace(/[^A-Za-z0-9_-]+/g, "");
+    const extPart = String(ext || "").replace(/^\.+/, "");
+    return (
+      base +
+      (suffixPart ? "_" + suffixPart : "") +
+      "_" +
+      formatExportDateStamp(date) +
+      (extPart ? "." + extPart : "")
+    );
+  };
+
+  /**
+   * Excel のシート名の制約に合わせる
+   * - 禁止文字 \ / ? * [ ] : と制御文字を "_" に置換
+   * - 先頭・末尾の ' を除去、最大 31 文字
+   * - 空になったら "Database"、Excel の予約名 "History" は "History_" にする
+   * @param {string} sheetName
+   * @returns {string}
+   */
+  window.sanitizeExcelSheetName = function (sheetName) {
+    let name = String(sheetName || "")
+      .replace(/[\\/?*\[\]:\u0000-\u001F\u007F]/g, "_")
+      .trim()
+      .replace(/^'+|'+$/g, "")
+      .trim();
+    name = sliceWithoutBrokenSurrogate(name, XLSX_SHEET_NAME_MAX)
+      .replace(/'+$/g, "")
+      .trim();
+    if (!name) return "Database";
+    if (name.toLowerCase() === "history") return "History_";
+    return name;
+  };
+
+  /**
+   * 出力対象と並び順から、論文配列の添字（0 始まり）を出力順に並べて返す
+   * @param {Array<object>} papers - シートの全論文（window.PubMeetState.currentDatabasePapers）
+   * @param {object} opts
+   * @param {string} [opts.scope="all"] - "all" | "visible"（絞り込み結果）| "selected"（チェック選択）
+   * @param {string} [opts.order="sheet"] - "sheet"（シートの行順）| "current"（画面の並び順）
+   * @param {Array<number>} [opts.filteredIndices] - 画面の絞り込み結果（画面の並び順。window.PubMeetState.dbFilteredIndices）
+   * @param {Set<number>|Array<number>} [opts.selectedIndices] - チェック選択中の添字
+   * @param {string} [opts.sortBy] - 画面のソート指定（scope が visible 以外で order=current のときに使う）
+   * @returns {Array<number>}
+   */
+  window.resolveDatabaseExportIndices = function (papers, opts) {
+    const list = Array.isArray(papers) ? papers : [];
+    const o = opts || {};
+    const scope = o.scope === "visible" || o.scope === "selected" ? o.scope : "all";
+    const order = o.order === "current" ? "current" : "sheet";
+    const isValid = function (idx) {
+      return Number.isInteger(idx) && idx >= 0 && idx < list.length;
+    };
+
+    let base;
+    if (scope === "visible") {
+      // 絞り込み結果はすでに画面の並び順になっている
+      base = (Array.isArray(o.filteredIndices) ? o.filteredIndices : []).filter(isValid);
+    } else if (order === "current") {
+      base = window.filterAndSortPapers(list, { sortBy: o.sortBy || "no_asc" });
+    } else {
+      base = list.map(function (_p, i) {
+        return i;
+      });
+    }
+
+    if (scope === "selected") {
+      const selected = new Set();
+      if (o.selectedIndices && typeof o.selectedIndices.forEach === "function") {
+        o.selectedIndices.forEach(function (v) {
+          if (isValid(v)) selected.add(v);
+        });
+      }
+      base = base.filter(function (idx) {
+        return selected.has(idx);
+      });
+    }
+
+    const seen = new Set();
+    const result = base.filter(function (idx) {
+      if (seen.has(idx)) return false;
+      seen.add(idx);
+      return true;
+    });
+    if (order === "sheet") {
+      result.sort(function (a, b) {
+        return a - b;
+      });
+    }
+    return result;
+  };
+
+  /**
+   * 1 セル分の値を出力用に整える（数値列は数値、それ以外は文字列。欠損プレースホルダーは空欄）
+   * @param {any} raw
+   * @param {object} col - 出力列定義
+   * @returns {string|number}
+   */
+  function toExportCellValue(raw, col) {
+    if (raw === null || raw === undefined) return "";
+
+    if (col.placeholder) {
+      if (col.placeholder === "ABSTRACT") {
+        if (window.isEmptyAbstract(typeof raw === "string" ? raw : String(raw))) {
+          return "";
+        }
+      } else {
+        const ph = window.appPlaceholders && window.appPlaceholders[col.placeholder];
+        if (
+          ph &&
+          String(raw).trim().toLowerCase() === String(ph).trim().toLowerCase()
+        ) {
+          return "";
+        }
+      }
+    }
+
+    if (col.type === "number") {
+      if (typeof raw === "number") return isFinite(raw) ? raw : "";
+      const s = String(raw).trim();
+      return /^-?\d+(?:\.\d+)?$/.test(s) ? Number(s) : s;
+    }
+    if (col.type === "year") {
+      if (typeof raw === "number") {
+        return Number.isInteger(raw) ? raw : String(raw);
+      }
+      const s = String(raw).trim();
+      if (/^\d{4}$/.test(s)) return Number(s);
+      // シート側で日付に自動変換された年（ISO 日時文字列）は年だけにする
+      if (/^\d{4}-\d{2}-\d{2}T/.test(s)) {
+        const y = window.normalizePublicationYear(s);
+        if (y !== null) return y;
+      }
+      return s;
+    }
+    return typeof raw === "string" ? raw : String(raw);
+  }
+
+  /**
+   * 論文配列から出力用の表データを作る（CSV / TSV / .xlsx 共通の入力）
+   * - 拡張列は対象論文のどれかに値があるときだけ全列まとめて含める
+   * - "No Abstract" / "No Year" / "Unknown Author" などの欠損プレースホルダーは空欄にする
+   * @param {Array<object>} papers - 出力する論文（出力順）
+   * @returns {{columns: Array<object>, rows: Array<Array<string|number>>, includedExtra: boolean}}
+   */
+  window.buildDatabaseExportTable = function (papers) {
+    const list = (Array.isArray(papers) ? papers : []).filter(Boolean);
+
+    const hasExtraValue = list.some(function (p) {
+      return window.DB_EXPORT_EXTRA_COLUMNS.some(function (col) {
+        const v = p[col.key];
+        return v !== null && v !== undefined && String(v).trim() !== "";
+      });
+    });
+
+    const columns = window.DB_EXPORT_BASE_COLUMNS.concat(
+      hasExtraValue ? window.DB_EXPORT_EXTRA_COLUMNS : [],
+    ).map(function (col) {
+      return Object.assign({}, col);
+    });
+
+    const rows = list.map(function (p) {
+      return columns.map(function (col) {
+        return toExportCellValue(p[col.key], col);
+      });
+    });
+
+    return { columns: columns, rows: rows, includedExtra: hasExtraValue };
+  };
+
+  /**
+   * 数式として誤評価される恐れのある文字列（先頭が = + - @、または先頭がタブ）に ' を前置する
+   * （サーバーの sanitizeSheetTextCell と同じ判定。数値はそのまま）
+   * @param {string|number} value
+   * @returns {string|number}
+   */
+  function guardSpreadsheetFormula(value) {
+    if (typeof value !== "string") return value;
+    return /^\s*[=+\-@]/.test(value) || /^\t/.test(value) ? "'" + value : value;
+  }
+
+  /**
+   * 表データを区切り文字テキストにする（CSV / TSV 共通）
+   * @param {object} table - buildDatabaseExportTable の戻り値
+   * @param {string} delimiter
+   * @param {boolean} guardFormula
+   * @returns {string}
+   */
+  function formatTableToDelimitedText(table, delimiter, guardFormula) {
+    const t = table || {};
+    const columns = Array.isArray(t.columns) ? t.columns : [];
+    const rows = Array.isArray(t.rows) ? t.rows : [];
+    const needsQuote = new RegExp("[\"\\r\\n" + (delimiter === "\t" ? "\\t" : delimiter) + "]");
+    const formatCell = function (value) {
+      if (value === null || value === undefined) return "";
+      let v = typeof value === "number" ? String(value) : String(value).replace(/\r\n?/g, "\n");
+      if (guardFormula && typeof value !== "number") v = guardSpreadsheetFormula(v);
+      return needsQuote.test(v) ? "\"" + v.replace(/"/g, "\"\"") + "\"" : v;
+    };
+    const lines = [
+      columns
+        .map(function (col) {
+          return formatCell(col.header);
+        })
+        .join(delimiter),
+    ];
+    rows.forEach(function (row) {
+      lines.push(row.map(formatCell).join(delimiter));
+    });
+    return lines.join("\r\n") + "\r\n";
+  }
+
+  /**
+   * 表データを RFC 4180 形式の CSV 文字列にする
+   * - , " 改行を含むセルは "..." で囲み、内部の " は "" にする。セル内改行は \n、行区切りは \r\n
+   * - bom: true で先頭に U+FEFF（UTF-8 で保存すると EF BB BF）を付ける（Windows 版 Excel の文字化け防止）
+   * - guardFormula: true で数式として評価されうる文字列に ' を前置する（Excel で開く用途向け）
+   * @param {object} table - buildDatabaseExportTable の戻り値
+   * @param {object} [options]
+   * @param {boolean} [options.bom=true]
+   * @param {boolean} [options.guardFormula=true]
+   * @returns {string}
+   */
+  window.formatTableToCSV = function (table, options) {
+    const o = options || {};
+    const text = formatTableToDelimitedText(table, ",", o.guardFormula !== false);
+    return (o.bom !== false ? "﻿" : "") + text;
+  };
+
+  /**
+   * 表データを Excel の A1 セルへ貼り付けられるタブ区切りテキストにする
+   * 貼り付け先は Excel 前提のため、数式防御は常に行う。タブ・改行・" を含むセルは "..." で囲む。
+   * @param {object} table - buildDatabaseExportTable の戻り値
+   * @returns {string}
+   */
+  window.formatTableToTSV = function (table) {
+    return formatTableToDelimitedText(table, "\t", true);
+  };
+
+  /**
+   * 文字列を UTF-8 のバイト列にする（TextEncoder が無い環境では自前で変換。孤立サロゲートは U+FFFD）
+   * @param {string} str
+   * @returns {Uint8Array}
+   */
+  window.encodeUtf8Bytes = function (str) {
+    const s = String(str === null || str === undefined ? "" : str);
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(s);
+    }
+    const out = [];
+    for (let i = 0; i < s.length; i++) {
+      let cp = s.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff) {
+        const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        } else {
+          cp = 0xfffd;
+        }
+      } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+        cp = 0xfffd;
+      }
+      if (cp < 0x80) {
+        out.push(cp);
+      } else if (cp < 0x800) {
+        out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      } else if (cp < 0x10000) {
+        out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else {
+        out.push(
+          0xf0 | (cp >> 18),
+          0x80 | ((cp >> 12) & 0x3f),
+          0x80 | ((cp >> 6) & 0x3f),
+          0x80 | (cp & 0x3f),
+        );
+      }
+    }
+    return new Uint8Array(out);
+  };
+
+  /** CRC-32 のテーブル（初回利用時に作る） */
+  let crc32Table = null;
+
+  /**
+   * IEEE 802.3 の CRC-32 を計算する（ZIP のチェックサム）
+   * @param {Uint8Array} bytes
+   * @returns {number} 符号なし 32 ビット整数
+   */
+  window.computeCrc32 = function (bytes) {
+    if (!crc32Table) {
+      crc32Table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) {
+          c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        }
+        crc32Table[n] = c >>> 0;
+      }
+    }
+    let crc = 0xffffffff;
+    for (let i = 0; i < bytes.length; i++) {
+      crc = crc32Table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  };
+
+  /**
+   * 無圧縮（STORE / Method 0）の ZIP を作る
+   * Local File Header と Central Directory の両方に CRC-32 とサイズを先に書く（Data Descriptor は使わない）。
+   * @param {Array<{name: string, data: string|Uint8Array}>} entries - 文字列は UTF-8 で格納する
+   * @param {object} [options]
+   * @param {Date} [options.date] - ファイルの更新日時（省略時は現在日時）
+   * @returns {Uint8Array}
+   */
+  window.buildStoredZipUint8Array = function (entries, options) {
+    const o = options || {};
+    const d = isValidDateValue(o.date) ? o.date : new Date();
+    const year = Math.min(Math.max(d.getFullYear(), 1980), 2107);
+    const dosTime = (d.getHours() << 11) | (d.getMinutes() << 5) | Math.floor(d.getSeconds() / 2);
+    const dosDate = ((year - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+
+    const prepared = (Array.isArray(entries) ? entries : []).map(function (e) {
+      const nameBytes = window.encodeUtf8Bytes(e.name);
+      const data = typeof e.data === "string" ? window.encodeUtf8Bytes(e.data) : e.data;
+      return {
+        nameBytes: nameBytes,
+        data: data,
+        crc: window.computeCrc32(data),
+        // 名前が ASCII 以外を含むときは UTF-8 フラグ（bit 11）を立てる
+        flags: /^[\x20-\x7e]*$/.test(e.name) ? 0 : 0x0800,
+      };
+    });
+
+    let localSize = 0;
+    let centralSize = 0;
+    prepared.forEach(function (p) {
+      localSize += 30 + p.nameBytes.length + p.data.length;
+      centralSize += 46 + p.nameBytes.length;
+    });
+    const out = new Uint8Array(localSize + centralSize + 22);
+    const view = new DataView(out.buffer);
+    let pos = 0;
+
+    prepared.forEach(function (p) {
+      p.offset = pos;
+      view.setUint32(pos, 0x04034b50, true);
+      view.setUint16(pos + 4, 20, true); // 展開に必要なバージョン
+      view.setUint16(pos + 6, p.flags, true);
+      view.setUint16(pos + 8, 0, true); // 圧縮方式: STORE
+      view.setUint16(pos + 10, dosTime, true);
+      view.setUint16(pos + 12, dosDate, true);
+      view.setUint32(pos + 14, p.crc, true);
+      view.setUint32(pos + 18, p.data.length, true);
+      view.setUint32(pos + 22, p.data.length, true);
+      view.setUint16(pos + 26, p.nameBytes.length, true);
+      view.setUint16(pos + 28, 0, true);
+      out.set(p.nameBytes, pos + 30);
+      out.set(p.data, pos + 30 + p.nameBytes.length);
+      pos += 30 + p.nameBytes.length + p.data.length;
+    });
+
+    const centralStart = pos;
+    prepared.forEach(function (p) {
+      view.setUint32(pos, 0x02014b50, true);
+      view.setUint16(pos + 4, 20, true); // 作成したバージョン
+      view.setUint16(pos + 6, 20, true);
+      view.setUint16(pos + 8, p.flags, true);
+      view.setUint16(pos + 10, 0, true);
+      view.setUint16(pos + 12, dosTime, true);
+      view.setUint16(pos + 14, dosDate, true);
+      view.setUint32(pos + 16, p.crc, true);
+      view.setUint32(pos + 20, p.data.length, true);
+      view.setUint32(pos + 24, p.data.length, true);
+      view.setUint16(pos + 28, p.nameBytes.length, true);
+      view.setUint16(pos + 30, 0, true); // extra field 長
+      view.setUint16(pos + 32, 0, true); // コメント長
+      view.setUint16(pos + 34, 0, true); // ディスク番号
+      view.setUint16(pos + 36, 0, true); // 内部属性
+      view.setUint32(pos + 38, 0, true); // 外部属性
+      view.setUint32(pos + 42, p.offset, true);
+      out.set(p.nameBytes, pos + 46);
+      pos += 46 + p.nameBytes.length;
+    });
+
+    view.setUint32(pos, 0x06054b50, true);
+    view.setUint16(pos + 4, 0, true);
+    view.setUint16(pos + 6, 0, true);
+    view.setUint16(pos + 8, prepared.length, true);
+    view.setUint16(pos + 10, prepared.length, true);
+    view.setUint32(pos + 12, pos - centralStart, true);
+    view.setUint32(pos + 16, centralStart, true);
+    view.setUint16(pos + 20, 0, true);
+    return out;
+  };
+
+  const XML_DECLARATION =
+    "\x3c?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?\x3e\r\n";
+  const OOXML_NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+  const OOXML_NS_DOC_REL =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const OOXML_NS_PKG_REL = "http://schemas.openxmlformats.org/package/2006/relationships";
+  const OOXML_NS_CONTENT_TYPES =
+    "http://schemas.openxmlformats.org/package/2006/content-types";
+  const OOXML_CT_PREFIX = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
+
+  /** .xlsx のセルスタイル番号（styles.xml の cellXfs の並び） */
+  const XLSX_STYLE = { DEFAULT: 0, HEADER: 1, WRAP: 2, TOP: 3 };
+  /** データ行の高さ（ポイント。折り返し列が約 3 行見える高さで固定する） */
+  const XLSX_DATA_ROW_HEIGHT = 45;
+
+  /**
+   * XML のテキスト・属性値として安全な文字列にする
+   * XML 1.0 で使えない制御文字を除き、改行を \n に揃え、& < > " ' を実体参照にする。
+   * @param {any} value
+   * @returns {string}
+   */
+  function escapeXmlValue(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .replace(/\r\n?/g, "\n")
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&apos;");
+  }
+
+  /**
+   * Excel のセルに入れる文字列を 32,767 文字以内に収める（超えたら末尾に印を付けて切り詰める）
+   * @param {string} text - 改行正規化・制御文字除去済みの文字列
+   * @returns {string}
+   */
+  function truncateForXlsxCell(text) {
+    if (text.length <= XLSX_CELL_MAX_CHARS) return text;
+    return (
+      sliceWithoutBrokenSurrogate(text, XLSX_CELL_MAX_CHARS - XLSX_TRUNCATED_SUFFIX.length) +
+      XLSX_TRUNCATED_SUFFIX
+    );
+  }
+
+  /**
+   * 1 始まりの列番号を Excel の列記号にする（1 → A, 27 → AA）
+   * @param {number} n
+   * @returns {string}
+   */
+  window.toExcelColumnLetter = function (n) {
+    let num = Math.max(1, Math.floor(n));
+    let s = "";
+    while (num > 0) {
+      const rem = (num - 1) % 26;
+      s = String.fromCharCode(65 + rem) + s;
+      num = Math.floor((num - 1) / 26);
+    }
+    return s;
+  };
+
+  /**
+   * 1 セル分の XML を作る（空セルは出力しない）
+   * 文字列は inlineStr（sharedStrings.xml を作らない）、数値は <v>。数式（<f>）は出力しない。
+   * @param {string} ref - セル参照（例: "B2"）
+   * @param {string|number} value
+   * @param {number} style
+   * @returns {string}
+   */
+  function buildXlsxCellXml(ref, value, style) {
+    if (typeof value === "number") {
+      if (!isFinite(value)) return "";
+      return "<c r=\"" + ref + "\" s=\"" + style + "\"><v>" + String(value) + "</v></c>";
+    }
+    const cleaned = String(value === null || value === undefined ? "" : value)
+      .replace(/\r\n?/g, "\n")
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F￾￿]/g, "");
+    if (cleaned === "") return "";
+    return (
+      "<c r=\"" + ref + "\" t=\"inlineStr\" s=\"" + style + "\"><is><t xml:space=\"preserve\">" +
+      escapeXmlValue(truncateForXlsxCell(cleaned)) +
+      "</t></is></c>"
+    );
+  }
+
+  /**
+   * 表データから .xlsx（Office Open XML）のバイト列を作る
+   * 構成: [Content_Types].xml / _rels/.rels / xl/workbook.xml / xl/_rels/workbook.xml.rels / xl/styles.xml / xl/worksheets/sheet1.xml
+   * 1 行目は太字・薄い背景・下罫線で固定し、オートフィルタと列幅を付ける。
+   * @param {object} table - buildDatabaseExportTable の戻り値（{ columns, rows }）
+   * @param {object} [options]
+   * @param {string} [options.sheetName] - シート名（sanitizeExcelSheetName を通す）
+   * @param {Date} [options.date] - ZIP に記録する更新日時
+   * @returns {Uint8Array}
+   */
+  window.buildXlsxUint8Array = function (table, options) {
+    const o = options || {};
+    const t = table || {};
+    const columns = Array.isArray(t.columns) ? t.columns : [];
+    const rows = Array.isArray(t.rows) ? t.rows : [];
+    const sheetName = window.sanitizeExcelSheetName(o.sheetName);
+    const colCount = Math.max(1, columns.length);
+    const lastCol = window.toExcelColumnLetter(colCount);
+    const lastRow = rows.length + 1;
+    const rangeRef = "A1:" + lastCol + lastRow;
+    const letters = [];
+    for (let i = 1; i <= colCount; i++) letters.push(window.toExcelColumnLetter(i));
+
+    const parts = [];
+    parts.push(
+      XML_DECLARATION,
+      "<worksheet xmlns=\"" + OOXML_NS_MAIN + "\" xmlns:r=\"" + OOXML_NS_DOC_REL + "\">",
+      "<dimension ref=\"" + rangeRef + "\"/>",
+      "<sheetViews><sheetView tabSelected=\"1\" workbookViewId=\"0\">",
+      "<pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/>",
+      "<selection pane=\"bottomLeft\" activeCell=\"A2\" sqref=\"A2\"/>",
+      "</sheetView></sheetViews>",
+      "<sheetFormatPr defaultRowHeight=\"15\"/>",
+    );
+    // <cols> は空だとスキーマ違反になるため、列があるときだけ出力する
+    if (columns.length > 0) {
+      parts.push("<cols>");
+      columns.forEach(function (col, i) {
+        const width = Number(col.width) > 0 ? Number(col.width) : 14;
+        parts.push(
+          "<col min=\"" + (i + 1) + "\" max=\"" + (i + 1) + "\" width=\"" + width + "\" customWidth=\"1\"/>",
+        );
+      });
+      parts.push("</cols>");
+    }
+    parts.push("<sheetData>");
+
+    parts.push("<row r=\"1\">");
+    columns.forEach(function (col, i) {
+      parts.push(buildXlsxCellXml(letters[i] + "1", String(col.header || ""), XLSX_STYLE.HEADER));
+    });
+    parts.push("</row>");
+
+    rows.forEach(function (row, r) {
+      const rowNum = r + 2;
+      parts.push(
+        "<row r=\"" + rowNum + "\" ht=\"" + XLSX_DATA_ROW_HEIGHT + "\" customHeight=\"1\">",
+      );
+      columns.forEach(function (col, c) {
+        const style = col.wrap ? XLSX_STYLE.WRAP : XLSX_STYLE.TOP;
+        parts.push(buildXlsxCellXml(letters[c] + rowNum, row[c], style));
+      });
+      parts.push("</row>");
+    });
+    parts.push(
+      "</sheetData>",
+      "<autoFilter ref=\"" + rangeRef + "\"/>",
+      "<pageMargins left=\"0.7\" right=\"0.7\" top=\"0.75\" bottom=\"0.75\" header=\"0.3\" footer=\"0.3\"/>",
+      "</worksheet>",
+    );
+    const sheetXml = parts.join("");
+
+    const filterRef =
+      "'" + sheetName.replace(/'/g, "''") + "'!$A$1:$" + lastCol + "$" + lastRow;
+    const workbookXml =
+      XML_DECLARATION +
+      "<workbook xmlns=\"" + OOXML_NS_MAIN + "\" xmlns:r=\"" + OOXML_NS_DOC_REL + "\">" +
+      "<bookViews><workbookView activeTab=\"0\"/></bookViews>" +
+      "<sheets><sheet name=\"" + escapeXmlValue(sheetName) + "\" sheetId=\"1\" r:id=\"rId1\"/></sheets>" +
+      "<definedNames><definedName name=\"_xlnm._FilterDatabase\" localSheetId=\"0\" hidden=\"1\">" +
+      escapeXmlValue(filterRef) +
+      "</definedName></definedNames>" +
+      "</workbook>";
+
+    const stylesXml =
+      XML_DECLARATION +
+      "<styleSheet xmlns=\"" + OOXML_NS_MAIN + "\">" +
+      "<fonts count=\"2\">" +
+      "<font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>" +
+      "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>" +
+      "</fonts>" +
+      "<fills count=\"3\">" +
+      "<fill><patternFill patternType=\"none\"/></fill>" +
+      "<fill><patternFill patternType=\"gray125\"/></fill>" +
+      "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F4F8\"/><bgColor indexed=\"64\"/></patternFill></fill>" +
+      "</fills>" +
+      "<borders count=\"2\">" +
+      "<border><left/><right/><top/><bottom/><diagonal/></border>" +
+      "<border><left/><right/><top/><bottom style=\"thin\"><color rgb=\"FF9AA3B5\"/></bottom><diagonal/></border>" +
+      "</borders>" +
+      "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>" +
+      "<cellXfs count=\"4\">" +
+      "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>" +
+      "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"center\"/></xf>" +
+      "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>" +
+      "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment vertical=\"top\"/></xf>" +
+      "</cellXfs>" +
+      "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>" +
+      "</styleSheet>";
+
+    const contentTypesXml =
+      XML_DECLARATION +
+      "<Types xmlns=\"" + OOXML_NS_CONTENT_TYPES + "\">" +
+      "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>" +
+      "<Default Extension=\"xml\" ContentType=\"application/xml\"/>" +
+      "<Override PartName=\"/xl/workbook.xml\" ContentType=\"" + OOXML_CT_PREFIX + "sheet.main+xml\"/>" +
+      "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"" + OOXML_CT_PREFIX + "worksheet+xml\"/>" +
+      "<Override PartName=\"/xl/styles.xml\" ContentType=\"" + OOXML_CT_PREFIX + "styles+xml\"/>" +
+      "</Types>";
+
+    const rootRelsXml =
+      XML_DECLARATION +
+      "<Relationships xmlns=\"" + OOXML_NS_PKG_REL + "\">" +
+      "<Relationship Id=\"rId1\" Type=\"" + OOXML_NS_DOC_REL + "/officeDocument\" Target=\"xl/workbook.xml\"/>" +
+      "</Relationships>";
+
+    const workbookRelsXml =
+      XML_DECLARATION +
+      "<Relationships xmlns=\"" + OOXML_NS_PKG_REL + "\">" +
+      "<Relationship Id=\"rId1\" Type=\"" + OOXML_NS_DOC_REL + "/worksheet\" Target=\"worksheets/sheet1.xml\"/>" +
+      "<Relationship Id=\"rId2\" Type=\"" + OOXML_NS_DOC_REL + "/styles\" Target=\"styles.xml\"/>" +
+      "</Relationships>";
+
+    return window.buildStoredZipUint8Array(
+      [
+        { name: "[Content_Types].xml", data: contentTypesXml },
+        { name: "_rels/.rels", data: rootRelsXml },
+        { name: "xl/workbook.xml", data: workbookXml },
+        { name: "xl/_rels/workbook.xml.rels", data: workbookRelsXml },
+        { name: "xl/styles.xml", data: stylesXml },
+        { name: "xl/worksheets/sheet1.xml", data: sheetXml },
+      ],
+      { date: o.date },
+    );
+  };
+
+  // 読み込み完了の番兵（必ずファイル末尾に置く）。
+  // このファイルが構文エラー等で末尾まで実行されなかったことを html_js_main の初期化処理で検知するために使う。
+  // ファイル名は文字列で持つ（GAS はコメントを除去して配信するが、文字列は残るので失敗したファイルを特定できる）。
+  window.pubmeetLibLoadedParts = (window.pubmeetLibLoadedParts || []).concat("html_js_lib_export");
+  // 全 lib ファイルが include 順にそろって末尾まで実行されたときだけ true にする。
+  // lib ファイルを増やしたら、ここと html_index.html の include を揃える（test_frontend_lib.mjs が一致を検査する）。
+  window.pubmeetLibLoaded =
+    window.pubmeetLibLoadedParts.join(",") ===
+    "html_js_lib_core,html_js_lib_papers,html_js_lib_search,html_js_lib_export";
+  })();
+</script>

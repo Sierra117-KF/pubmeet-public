@@ -1,0 +1,1113 @@
+<!-- PubMed検索ページ -->
+<div class="page active" id="pubmed-search">
+  <div class="page-header">
+    <h2><i class="fas fa-search"></i> PubMed論文検索</h2>
+    <p class="page-subtitle">
+      AI で中核検索式を作り、ヒット件数を確認してから論文を取得・手動選択してデータベースへ保存します（ChatGPT などのチャット AI の回答や自作の検索式も使えます）。
+    </p>
+  </div>
+
+  <!-- 検索条件フォーム -->
+  <div class="section zone--query">
+    <div class="section-header zone-header">
+      <h2><span class="zone-step">1</span> 検索条件</h2>
+    </div>
+    <form id="pubmed-search-form" novalidate>
+      <div class="form-group">
+        <label for="keyword-main">
+          キーワード
+          <span class="label-tag label-tag-required">必須</span>
+        </label>
+        <input
+          type="text"
+          id="keyword-main"
+          class="form-control"
+          placeholder="例: 高齢者の転倒を予防する運動療法"
+          aria-describedby="keyword-main-note"
+          required
+        />
+        <p class="form-field-note" id="keyword-main-note">
+          <i class="fas fa-info-circle" aria-hidden="true"></i>
+          短い文章がおすすめです（単語・英語も可）
+        </p>
+      </div>
+
+      <div class="form-row form-row-align-top">
+        <div class="form-group">
+          <label for="keyword-author">
+            著者名
+            <span class="label-tag label-tag-optional">任意</span>
+          </label>
+          <input
+            type="text"
+            id="keyword-author"
+            class="form-control"
+            placeholder="例: Smith J"
+          />
+        </div>
+        <div class="form-group">
+          <label for="keyword-type">
+            論文タイプ（機械フィルタ）
+            <span class="label-tag label-tag-optional">任意</span>
+          </label>
+          <select id="keyword-type" class="form-control">
+            <option value="">選択なし</option>
+            <option value="システマティックレビューまたはメタアナリシス">
+              システマティックレビューまたはメタアナリシス
+            </option>
+            <option value="システマティックレビュー">
+              システマティックレビュー
+            </option>
+            <option value="メタアナリシス">メタアナリシス</option>
+            <option value="RCT">RCT（ランダム化比較試験）</option>
+            <option value="臨床試験">臨床試験（Clinical Trial）</option>
+            <option value="観察研究">観察研究（コホート・症例対照・横断など）</option>
+            <option value="ガイドライン">ガイドライン（Practice Guideline）</option>
+            <option value="レビュー">レビュー（Review）</option>
+            <option value="コホート研究">コホート研究</option>
+            <option value="症例対照研究">症例対照研究</option>
+            <option value="横断研究">横断研究</option>
+            <option value="症例報告">症例報告（Case Reports）</option>
+          </select>
+          <p class="form-field-note">
+            <i class="fas fa-info-circle" aria-hidden="true"></i>
+            ※出版直後の最新論文は論文タイプ（<code>[pt]</code>）や MeSH 索引が未付与のことがあり、指定すると最新論文が漏れる場合があります。
+          </p>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="keyword-year-preset">
+            発行年（機械フィルタ）
+          </label>
+          <div class="year-filter-group">
+            <select id="keyword-year-preset" class="form-control">
+              <option value="last_10" selected>過去10年（既定）</option>
+              <option value="last_5">過去5年</option>
+              <option value="all">全期間</option>
+              <option value="custom">年範囲を指定</option>
+            </select>
+            <input
+              type="text"
+              id="keyword-year"
+              class="form-control"
+              placeholder="例: 2020-2023 / 2022 / 2020-"
+              style="display: none"
+              aria-label="発行年のカスタム範囲"
+            />
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="keyword-free">
+            全文フリーの有無（機械フィルタ）
+            <span class="label-tag label-tag-optional">任意</span>
+          </label>
+          <select id="keyword-free" class="form-control">
+            <option value="">選択なし</option>
+            <option value="pmc">PMC全文公開のみ</option>
+            <option value="free">全文フリー（PMC＋出版社サイト）</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label for="search-sort">
+            PubMed 取得時の並び順
+          </label>
+          <select id="search-sort" class="form-control">
+            <option value="relevance" selected>関連度順（Best Match）</option>
+            <option value="pub_date">出版日 新しい順</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-actions search-form-actions">
+        <div
+          class="search-form-primary"
+          role="group"
+          aria-labelledby="formula-create-label"
+        >
+          <span class="search-form-primary-label" id="formula-create-label"
+            >検索式を作成</span
+          >
+          <div class="search-form-primary-actions">
+            <button
+              type="submit"
+              class="btn btn-primary"
+              id="previewFormulaButton"
+              title="入力した条件から Gemini API で検索式を作成し、ヒット件数を確認します（Gemini API キーを使います）"
+            >
+              <i class="fas fa-key" aria-hidden="true"></i>
+              Geminiで作成
+            </button>
+            <button
+              type="button"
+              class="btn btn-outline"
+              id="openChatFormulaButton"
+              title="チャット AI に貼り付ける指示文をコピーし、回答の検索式を取り込むパネルを開きます（Gemini API を使いません）"
+            >
+              <i class="fas fa-comments" aria-hidden="true"></i>
+              チャットAIで作成
+            </button>
+          </div>
+        </div>
+        <div class="search-form-secondary-actions">
+          <button
+            type="button"
+            class="btn btn-outline btn-md"
+            id="openSearchHistoryModalButton"
+            title="論文の取得まで進んだ過去の検索を一覧し、復元や再取得をします（件数の確認だけの検索は残りません）"
+          >
+            <i class="fas fa-clock-rotate-left" aria-hidden="true"></i>
+            検索履歴
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-md"
+            id="loadCachedResultsButton"
+            title="PubMed_Output シートに一時保管されている検索結果を読み込みます"
+          >
+            <i class="fas fa-history" aria-hidden="true"></i>
+            一時保管を読み込む
+            <span
+              class="btn-count-badge"
+              id="cached-results-count"
+              style="display: none"
+            ></span>
+          </button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <!-- チャット AI の回答・自作の検索式を取り込むパネル。「Geminiで作成」の代わりに検索式を作る場所なので、工程 1 と同じ青にする（開・畳・閉は html_js_search_formula の setChatFormulaPanelState が切り替える） -->
+  <div
+    class="section zone--query chat-formula-section"
+    id="chat-formula-section"
+    style="display: none"
+  >
+    <div class="chat-formula-folded">
+      <span class="chat-formula-folded-text">
+        <i class="fas fa-check-circle" aria-hidden="true"></i>
+        検索式を取り込みました
+      </span>
+      <button
+        type="button"
+        class="btn btn-outline btn-sm"
+        id="reopenChatFormulaButton"
+      >
+        <i class="fas fa-paste" aria-hidden="true"></i>
+        別の検索式を貼り付ける
+      </button>
+    </div>
+
+    <div class="chat-formula-main">
+      <div class="section-header zone-header chat-formula-header">
+        <h2>
+          <i class="fas fa-comments"></i>
+          <span id="chat-formula-title">チャットAIで検索式を作成</span>
+        </h2>
+        <button
+          type="button"
+          class="close-modal"
+          id="closeChatFormulaButton"
+          aria-label="検索式の取り込みパネルを閉じる"
+        >
+          <i class="fas fa-times" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <ol class="chat-formula-steps">
+        <li class="chat-formula-step">
+          <span class="chat-formula-step-title">コピーした指示文をチャット AI に貼り付ける</span>
+          <!-- Gemini を優先する（このアプリの利用者は Google アカウントを持ち、指示文も Gemini で調整しているため） -->
+          <div class="chat-formula-links">
+            <a
+              href="https://gemini.google.com/app"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-primary"
+            >
+              Gemini Appを開く
+              <i class="fas fa-arrow-up-right-from-square" aria-hidden="true"></i>
+            </a>
+            <a
+              href="https://chatgpt.com/"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-outline btn-sm"
+            >
+              ChatGPT
+              <i class="fas fa-arrow-up-right-from-square" aria-hidden="true"></i>
+            </a>
+            <a
+              href="https://claude.ai/new"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-outline btn-sm"
+            >
+              Claude.ai
+              <i class="fas fa-arrow-up-right-from-square" aria-hidden="true"></i>
+            </a>
+          </div>
+          <p class="chat-formula-links-note">
+            Gemini App がおすすめです。Google アカウントですぐ使え（API キーは不要）、指示文も Gemini に合わせて調整しています。
+          </p>
+          <!-- キーワードが空のとき・指示文を受け取れていないときの案内（文は JS が入れる） -->
+          <p
+            class="chat-formula-status"
+            id="chat-formula-prompt-notice"
+            role="status"
+          ></p>
+        </li>
+        <li class="chat-formula-step">
+          <span class="chat-formula-step-title">回答の検索式をコピーする</span>
+        </li>
+        <li class="chat-formula-step">
+          <span class="chat-formula-step-title">検索式を貼り付ける（自作の検索式も使えます）</span>
+          <!-- クリップボードを読み取れないブラウザでは、JS がこの行を隠して入力欄を開いたままにする -->
+          <div class="chat-formula-actions" id="chat-formula-paste-actions">
+            <button
+              type="button"
+              class="btn btn-primary"
+              id="readClipboardFormulaButton"
+            >
+              <i class="fas fa-paste" aria-hidden="true"></i>
+              クリップボードから貼り付け
+            </button>
+            <button
+              type="button"
+              class="btn btn-outline"
+              id="toggleChatFormulaManualButton"
+              aria-expanded="false"
+              aria-controls="chat-formula-manual"
+            >
+              手動で貼り付ける
+              <i class="fas fa-chevron-down" aria-hidden="true"></i>
+            </button>
+          </div>
+          <p
+            class="chat-formula-status"
+            id="chat-formula-status"
+            role="status"
+          ></p>
+          <!-- 普段は閉じておき、「手動で貼り付ける」を押したとき・確認や修正が必要なときに開く -->
+          <div
+            class="chat-formula-manual"
+            id="chat-formula-manual"
+            style="display: none"
+          >
+            <textarea
+              id="chat-formula-input"
+              class="form-control chat-formula-text"
+              rows="4"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              aria-label="貼り付ける検索式"
+              aria-describedby="chat-formula-status"
+              placeholder='例: ("Stroke"[mh] OR stroke[tiab]) AND (gait[tiab] OR walking[tiab])'
+            ></textarea>
+            <div class="chat-formula-actions">
+              <button
+                type="button"
+                class="btn btn-outline"
+                id="submitChatFormulaButton"
+              >
+                <i class="fas fa-calculator" aria-hidden="true"></i>
+                <span id="submitChatFormulaButtonLabel">件数を確認</span>
+              </button>
+            </div>
+          </div>
+        </li>
+      </ol>
+
+      <div class="chat-formula-footer">
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          id="copyChatPromptButton"
+        >
+          <i class="fas fa-copy" aria-hidden="true"></i>
+          指示文をもう一度コピー
+        </button>
+        <details class="chat-formula-prompt" id="chat-formula-prompt-details">
+          <summary>指示文を表示</summary>
+          <textarea
+            id="chat-formula-prompt-text"
+            class="form-control chat-formula-text"
+            rows="8"
+            readonly
+            aria-label="チャットAIへの指示文"
+            placeholder="キーワードを入力すると、ここに指示文が表示されます。"
+          ></textarea>
+        </details>
+      </div>
+      <p class="form-field-note">
+        <i class="fas fa-info-circle" aria-hidden="true"></i>
+        患者情報や未発表の内容は入力しないでください。
+      </p>
+    </div>
+  </div>
+
+  <!-- 中核検索式の確認・対話的調整パネル -->
+  <div
+    class="section zone--formula"
+    id="formula-section"
+    style="display: none"
+  >
+    <div class="section-header zone-header">
+      <h2><span class="zone-step">2</span> 中核検索式の確認・調整</h2>
+    </div>
+
+    <!-- 件数・適用フィルタのサマリー -->
+    <div
+      class="formula-preview-summary"
+      id="formula-preview-summary"
+      style="display: none"
+    >
+      <div class="formula-summary-main">
+        <span class="formula-hit-badge" id="formula-total-count-badge"
+          >総ヒット数: 0件</span
+        >
+        <span class="formula-applied-filters" id="formula-applied-filters"></span>
+      </div>
+      <p
+        class="formula-manual-date-note"
+        id="formula-manual-date-note"
+        style="display: none"
+      >
+        <i class="fas fa-pen-to-square" aria-hidden="true"></i>
+        中核検索式に日付条件が直接含まれているため、UI の発行年フィルタ自動付与はスキップし手編集を優先しています。
+      </p>
+      <div
+        class="formula-stale-notice"
+        id="formula-stale-notice"
+        style="display: none"
+      >
+        <i class="fas fa-rotate" aria-hidden="true"></i>
+        <span id="formula-stale-notice-text" role="status"></span>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          id="recountFormulaButton"
+        >
+          件数を再確認
+        </button>
+      </div>
+    </div>
+
+    <!-- 自動修正の通知バナー（2段階プレビューの条件付き Step 3 で採用されたときのみ表示） -->
+    <div
+      class="formula-autofix-banner"
+      id="formula-autofix-banner"
+      role="status"
+      style="display: none"
+    >
+      <i class="fas fa-wand-magic-sparkles" aria-hidden="true"></i>
+      <div class="formula-autofix-body">
+        <strong class="formula-autofix-title">検索式を自動修正しました</strong>
+        <p class="formula-autofix-text" id="formula-autofix-text"></p>
+      </div>
+      <button
+        type="button"
+        class="btn btn-outline btn-sm formula-autofix-revert-btn"
+        id="revertAutoFixButton"
+      >
+        <i class="fas fa-undo" aria-hidden="true"></i>
+        元の式に戻す
+      </button>
+    </div>
+
+    <!-- 上限超過の常時警告バナー（プレビュー側） -->
+    <div
+      class="omitted-warning-banner"
+      id="formula-omitted-banner"
+      role="alert"
+      style="display: none"
+    >
+      <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+      <div class="omitted-warning-body">
+        <strong class="omitted-warning-title">取得上限を超えています（未取得論文あり）</strong>
+        <p class="omitted-warning-text" id="formula-omitted-text"></p>
+      </div>
+      <button
+        type="button"
+        class="btn btn-text btn-sm omitted-narrow-btn"
+        id="omittedBannerNarrowButton"
+        title="Gemini API キーを使います"
+      >
+        <i class="fas fa-key" aria-hidden="true"></i>
+        Geminiで絞る
+      </button>
+    </div>
+
+    <!-- PubMed 警告・エラー一覧（PhraseNotFound / FieldNotFound / WarningList） -->
+    <div
+      class="pubmed-warning-box"
+      id="formula-pubmed-warnings"
+      style="display: none"
+    >
+      <div class="pubmed-warning-header">
+        <i class="fas fa-circle-exclamation" aria-hidden="true"></i>
+        <span>PubMed からの注意・解釈警告</span>
+      </div>
+      <ul class="pubmed-warning-list" id="formula-pubmed-warnings-list"></ul>
+    </div>
+
+    <!-- 0 件・警告・上限超過のときに出す、チャット AI に渡す修正用の指示文のコピー（指示文は件数確認・論文取得の応答に入っている） -->
+    <div
+      class="formula-chat-refine"
+      id="formula-chat-refine"
+      style="display: none"
+    >
+      <span class="formula-chat-refine-text">
+        今の検索式と確認結果（件数・警告など）をもとに、チャット AI に修正を頼むこともできます（Gemini API は使いません）。
+      </span>
+      <button
+        type="button"
+        class="btn btn-outline btn-sm"
+        id="copyChatRefineButton"
+      >
+        <i class="fas fa-comments" aria-hidden="true"></i>
+        修正用の指示文をコピー
+      </button>
+    </div>
+
+    <!-- 新着差分フィルタ（[edat]）のアクティブチップ -->
+    <div
+      class="formula-delta-chip-wrap"
+      id="formula-delta-chip-wrap"
+      style="display: none"
+    >
+      <span class="formula-delta-chip" id="formula-delta-chip">
+        <i class="fas fa-calendar-plus" aria-hidden="true"></i>
+        <span id="formula-delta-chip-text"></span>
+        <button
+          type="button"
+          class="formula-delta-chip-close"
+          id="clearFormulaDeltaButton"
+          aria-label="新着差分フィルタを解除"
+          title="新着差分フィルタを解除して通常検索に戻す"
+        >
+          <i class="fas fa-times" aria-hidden="true"></i>
+        </button>
+      </span>
+      <span class="formula-delta-chip-hint">
+        PubMed 登録日（<code>[edat]</code>）で表示の日付以降に絞り込み中（時差による取りこぼしを防ぐため、履歴の実行日の前日から確認します。中核検索式は元のまま、実行時に自動結合します）
+      </span>
+    </div>
+
+    <!-- 確定済みの中核検索式。普段は読まれないので画面には出さず、編集は「中核検索式を編集する」のモーダルで行う -->
+    <input type="hidden" id="search-formula" />
+
+    <!-- 検索式の AI 調整・論文取得ボタン -->
+    <div class="formula-action-bar">
+      <div class="formula-action-left">
+        <button
+          type="button"
+          class="btn btn-outline btn-md"
+          id="narrowFormulaButton"
+          title="Gemini API キーを使います"
+        >
+          <i class="fas fa-key" aria-hidden="true"></i>
+          Geminiで絞る
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline btn-md"
+          id="broadenFormulaButton"
+          title="Gemini API キーを使います"
+        >
+          <i class="fas fa-key" aria-hidden="true"></i>
+          Geminiで広げる
+        </button>
+        <!-- 稀にしか使わないので、文字だけのボタンにして調整ボタンの後ろに置く -->
+        <button
+          type="button"
+          class="btn btn-text btn-sm"
+          id="openFormulaEditorButton"
+          aria-haspopup="dialog"
+        >
+          <i class="fas fa-pen-to-square" aria-hidden="true"></i>
+          中核検索式を編集する
+        </button>
+      </div>
+      <div class="formula-action-right">
+        <button
+          type="button"
+          class="btn btn-primary"
+          id="executeFormulaButton"
+        >
+          <i class="fas fa-download" aria-hidden="true"></i>
+          <span id="executeFormulaButtonLabel">この検索式で論文を取得</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- カスタム調整指示 -->
+    <div class="formula-refine-custom">
+      <input
+        type="text"
+        id="formula-refine-instruction"
+        class="form-control form-control-sm"
+        placeholder="Geminiへの指示（例: 動物実験を除外）"
+        aria-label="Geminiへの追加指示（検索式の調整）"
+      />
+      <button
+        type="button"
+        class="btn btn-outline btn-md"
+        id="customRefineFormulaButton"
+        title="Gemini API キーを使います"
+      >
+        <i class="fas fa-key" aria-hidden="true"></i>
+        指示を反映
+      </button>
+    </div>
+  </div>
+
+  <!-- 検索結果プレビュー（手動チェック選択＆高速絞り込み・ソート） -->
+  <div
+    class="section zone--papers"
+    id="results-section"
+    style="display: none"
+  >
+    <div class="section-header zone-header">
+      <h2><span class="zone-step">3</span> 検索結果プレビュー</h2>
+      <div class="results-header-controls">
+        <div class="badge badge-muted" id="results-saved-count" style="display: none">
+          保存済み 0件
+        </div>
+        <div class="badge badge-pmc" id="results-pmc-count">
+          PMCあり 0件
+        </div>
+        <div class="badge badge-primary" id="results-count">0件</div>
+      </div>
+    </div>
+
+    <!-- eLink芋づる式探索・新着差分検索時の由来インフォバナー -->
+    <div
+      class="results-origin-banner"
+      id="results-origin-banner"
+      style="display: none"
+    >
+      <div class="results-origin-banner-main">
+        <span class="paper-badge paper-badge--origin" id="results-origin-badge">
+          <i class="fas fa-diagram-project" aria-hidden="true"></i>
+          <span id="results-origin-badge-text"></span>
+        </span>
+        <strong class="results-origin-label" id="results-origin-label"></strong>
+      </div>
+      <p
+        class="results-origin-missing"
+        id="results-origin-missing"
+        style="display: none"
+      ></p>
+      <p
+        class="results-origin-disclaimer"
+        id="results-origin-disclaimer"
+        style="display: none"
+      >
+        <i class="fas fa-info-circle" aria-hidden="true"></i>
+        被引用論文・参考文献は、PubMed に登録されている引用情報だけを表示します。実際には引用や参考文献があっても、0 件になったり一部しか出なかったりすることがあります。
+      </p>
+    </div>
+
+    <!-- 上限超過の常時警告バナー（結果画面側） -->
+    <div
+      class="omitted-warning-banner"
+      id="results-omitted-banner"
+      role="alert"
+      style="display: none"
+    >
+      <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+      <div class="omitted-warning-body">
+        <strong class="omitted-warning-title">取得上限により未取得の論文があります</strong>
+        <p class="omitted-warning-text" id="results-omitted-text"></p>
+      </div>
+      <button
+        type="button"
+        class="btn btn-text btn-sm omitted-narrow-btn"
+        id="resultsOmittedNarrowButton"
+        title="Gemini API キーを使います"
+      >
+        <i class="fas fa-key" aria-hidden="true"></i>
+        Geminiで絞る
+      </button>
+    </div>
+
+    <!-- 検索式での取得で、書誌を取得できなかった PMID の警告（eLink 探索では由来バナーの中に出す） -->
+    <div
+      class="omitted-warning-banner"
+      id="results-missing-banner"
+      role="alert"
+      style="display: none"
+    >
+      <i class="fas fa-exclamation-triangle" aria-hidden="true"></i>
+      <div class="omitted-warning-body">
+        <strong class="omitted-warning-title">書誌を取得できなかった論文があります</strong>
+        <p class="omitted-warning-text" id="results-missing-text"></p>
+      </div>
+    </div>
+
+    <!-- クライアント側リアルタイム絞り込み＆ソートパネル（DB画面と共通関数利用） -->
+    <div class="db-filter-panel" id="search-filter-panel">
+      <div class="db-filter-row db-filter-row--primary">
+        <div class="db-search-input-wrap">
+          <i class="fas fa-search db-search-icon" aria-hidden="true"></i>
+          <input
+            type="text"
+            id="search-preview-query"
+            class="form-control form-control-sm db-search-input"
+            placeholder="タイトル・著者・要約で絞り込み"
+            title="タイトル・著者・ジャーナル・要約（日本語訳を含む）から絞り込みます。スペースで区切るとすべての語を含む論文に絞ります"
+            aria-label="検索結果内キーワード絞り込み"
+          />
+          <button
+            type="button"
+            class="db-search-clear-btn"
+            id="search-preview-query-clear"
+            aria-label="絞り込み語をクリア"
+            style="display: none"
+          >
+            <i class="fas fa-times" aria-hidden="true"></i>
+          </button>
+        </div>
+        <div class="db-filter-primary-controls">
+          <label
+            class="pmc-filter-toggle"
+            id="unsaved-filter-toggle"
+            for="filter-unsaved-only"
+          >
+            <input type="checkbox" id="filter-unsaved-only" />
+            <span>未保存のみ</span>
+          </label>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm db-filter-toggle-btn"
+            id="search-filter-toggle-btn"
+            aria-expanded="false"
+            aria-controls="search-filter-advanced"
+          >
+            <i class="fas fa-sliders-h" aria-hidden="true"></i>
+            <span>詳細フィルタ</span>
+            <span
+              class="filter-active-badge"
+              id="search-filter-active-count"
+              hidden
+            ></span>
+            <i
+              class="fas fa-chevron-down filter-toggle-caret"
+              aria-hidden="true"
+            ></i>
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm"
+            id="search-filter-reset-btn"
+            style="display: none"
+          >
+            <i class="fas fa-undo" aria-hidden="true"></i>
+            条件クリア
+          </button>
+        </div>
+      </div>
+
+      <div class="db-filter-advanced" id="search-filter-advanced" hidden>
+        <div class="db-filter-advanced-grid">
+          <div class="db-filter-group">
+            <label for="search-preview-sort" class="db-inline-label"
+              >並び順</label
+            >
+            <select id="search-preview-sort" class="form-control form-control-sm">
+              <option value="no_asc">取得順（No. 昇順）</option>
+              <option value="no_desc">取得順（No. 降順）</option>
+              <option value="year_desc">出版年 新しい順</option>
+              <option value="year_asc">出版年 古い順</option>
+              <option value="journal_asc">ジャーナル名順</option>
+            </select>
+          </div>
+
+          <div class="db-filter-group">
+            <label for="search-preview-pubtype" class="db-inline-label"
+              >研究デザイン</label
+            >
+            <select
+              id="search-preview-pubtype"
+              class="form-control form-control-sm"
+            >
+              <option value="">すべて</option>
+              <option value="Meta-Analysis">Meta-Analysis</option>
+              <option value="Systematic Review">Systematic Review</option>
+              <option value="RCT">RCT</option>
+              <option value="Clinical Trial">Clinical Trial</option>
+              <option value="Observational">Observational</option>
+              <option value="Guideline">Guideline</option>
+              <option value="Review">Review</option>
+              <option value="Case Report">Case Report</option>
+              <option value="Preprint">Preprint</option>
+              <option value="未分類 / 一般論文">未分類 / 一般論文</option>
+            </select>
+          </div>
+
+          <div class="db-filter-group">
+            <label for="search-preview-retraction" class="db-inline-label"
+              >撤回状態</label
+            >
+            <select
+              id="search-preview-retraction"
+              class="form-control form-control-sm"
+            >
+              <option value="">すべて</option>
+              <option value="hide_retracted">撤回済みを隠す</option>
+              <option value="flagged">警告ありのみ（撤回・懸念・通知）</option>
+              <option value="retracted">撤回済みのみ</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="db-filter-toggles-row">
+          <label
+            class="pmc-filter-toggle"
+            id="pmc-filter-toggle"
+            for="filter-pmc-only"
+          >
+            <input type="checkbox" id="filter-pmc-only" />
+            <span>PMC全文あり</span>
+          </label>
+          <label
+            class="pmc-filter-toggle"
+            id="selected-filter-toggle"
+            for="filter-selected-only"
+          >
+            <input type="checkbox" id="filter-selected-only" />
+            <span>保存選択済みのみ</span>
+          </label>
+        </div>
+
+        <p class="db-filter-footnote">
+          <i class="fas fa-info-circle" aria-hidden="true"></i>
+          新着論文は MEDLINE の索引付けが完了しておらず、研究デザインが未付与（「未分類 / 一般論文」）の場合があります。詳細モーダル閲覧中は <code>S</code> キーで保存選択を切り替えられます。
+        </p>
+      </div>
+    </div>
+
+    <!-- 手動チェック選択＆保存操作バー -->
+    <div class="search-selection-toolbar" id="search-selection-toolbar">
+      <div class="search-selection-buttons">
+        <button
+          type="button"
+          class="btn btn-text btn-sm"
+          id="selectVisibleSearchBtn"
+        >
+          <i class="fas fa-check-square" aria-hidden="true"></i>
+          一致全件を選択
+        </button>
+        <button
+          type="button"
+          class="btn btn-text btn-sm"
+          id="deselectAllSearchBtn"
+          disabled
+        >
+          <i class="far fa-square" aria-hidden="true"></i>
+          選択解除
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline btn-md"
+          id="translateSearchResultsBtn"
+          title="現在の絞り込み条件に一致する論文のうち、未翻訳のアブストラクトを日本語に翻訳します"
+          disabled
+        >
+          <i class="fas fa-language" aria-hidden="true"></i>
+          <!-- .btn の gap で文の途中に隙間ができないよう、外側の span で 1 つにまとめる -->
+          <span
+            >アブストラクト翻訳<span
+              class="label-desktop-only"
+              id="translateSearchResultsBtnLabel"
+            ></span
+          ></span>
+        </button>
+      </div>
+      <div class="search-save-bar">
+        <label for="database-sheet" class="search-save-sheet-label">
+          <i class="fas fa-database" aria-hidden="true"></i>
+          保存先
+        </label>
+        <div class="search-sheet-selector">
+          <select id="database-sheet" class="form-control form-control-sm">
+            <option value="">-- 保存先シートを選択 --</option>
+            <!-- 選択肢はJSで動的に追加 -->
+          </select>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm search-sheet-create-btn"
+            id="openCreateSheetModalFromSearchButton"
+            title="新しいデータベースシートを作成します"
+          >
+            <i class="fas fa-plus-circle" aria-hidden="true"></i>
+            新規シート作成
+          </button>
+        </div>
+        <div class="search-save-action">
+          <button type="button" class="btn btn-save" id="saveButton" disabled>
+            <i class="fas fa-save" aria-hidden="true"></i>
+            <span id="saveButtonLabel">データベースに保存 (0件)</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <p class="results-filter-note" id="results-filter-note" style="display: none">
+      <i class="fas fa-info-circle" aria-hidden="true"></i>
+      <span id="results-filter-note-text"></span>
+    </p>
+
+    <div class="results-preview" id="results-preview">
+      <!-- 結果はJSで動的に挿入 -->
+    </div>
+
+    <!-- 段階描画（50件単位）フッター（スタイルは DB 画面の .db-pagination-* を共用） -->
+    <div
+      class="db-pagination-bar"
+      id="search-pagination-bar"
+      style="display: none"
+    >
+      <span class="db-pagination-info" id="search-pagination-info"></span>
+      <div class="db-pagination-actions">
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          id="search-load-more-btn"
+        >
+          <i class="fas fa-chevron-down" aria-hidden="true"></i>
+          さらに50件を表示
+        </button>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          id="search-show-all-btn"
+        >
+          すべて表示
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 画面下の操作バー（768px 以下）。transform の残る .section の中に置くと、画面ではなくセクションが固定の基準になる -->
+  <div
+    class="mobile-action-bar"
+    id="mobile-save-bar"
+    role="group"
+    aria-label="選択中の論文の保存"
+    hidden
+  >
+    <div class="mobile-action-bar-count">
+      <span id="mobile-save-count"></span>
+      <span class="mobile-action-bar-note" id="mobile-save-hidden-note"></span>
+    </div>
+    <div class="mobile-action-bar-buttons">
+      <button type="button" class="btn btn-save" id="mobileSaveButton">
+        <i class="fas fa-save" aria-hidden="true"></i>
+        保存
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- 撤回済み論文を含む保存時の確認モーダル（誤保存防止ガード3） -->
+<div
+  class="modal"
+  id="retractedSaveConfirmModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="retracted-save-modal-title"
+>
+  <div class="modal-content modal-content-md">
+    <div class="modal-header">
+      <h3 id="retracted-save-modal-title">
+        <i
+          class="fas fa-exclamation-triangle modal-title-icon modal-title-icon--danger"
+          aria-hidden="true"
+        ></i>
+        撤回済み論文が含まれています
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeRetractedSaveModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p id="retracted-save-confirm-message">
+        選択中に撤回済み（Retracted）の論文が含まれています。このままデータベースへ保存しますか？
+      </p>
+      <p class="modal-warning-text">
+        <i class="fas fa-shield-alt" aria-hidden="true"></i>
+        撤回済み論文の誤引用を防ぐため、特別な目的（撤回研究の調査など）がない限り除外して保存することを推奨します。
+      </p>
+    </div>
+    <div class="modal-footer retracted-save-footer">
+      <button
+        type="button"
+        class="btn btn-outline retracted-save-cancel"
+        id="cancelRetractedSaveButton"
+      >
+        キャンセル
+      </button>
+      <button
+        type="button"
+        class="btn btn-danger"
+        id="confirmSaveWithRetractedButton"
+      >
+        <i class="fas fa-save" aria-hidden="true"></i>
+        撤回済みを含めて保存
+      </button>
+      <button
+        type="button"
+        class="btn btn-save"
+        id="saveWithoutRetractedButton"
+      >
+        <i class="fas fa-filter" aria-hidden="true"></i>
+        撤回済みを除外して保存
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- 検索履歴モーダル -->
+<div
+  class="modal"
+  id="searchHistoryModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="search-history-modal-title"
+>
+  <div class="modal-content modal-content-lg">
+    <div class="modal-header">
+      <h3 id="search-history-modal-title">
+        <i class="fas fa-clock-rotate-left modal-title-icon" aria-hidden="true"></i>
+        検索履歴
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeSearchHistoryModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body search-history-modal-body">
+      <p class="modal-field-hint">
+        論文の取得まで進んだ検索が残ります（検索式の作成や件数の確認だけでは残りません）。
+      </p>
+      <div class="search-history-toolbar">
+        <div class="db-search-input-wrap">
+          <i class="fas fa-search db-search-icon" aria-hidden="true"></i>
+          <input
+            type="text"
+            id="history-search-filter"
+            class="form-control form-control-sm db-search-input"
+            placeholder="キーワード・検索式・シート名・SearchID で履歴を絞り込み"
+            aria-label="検索履歴の絞り込み"
+          />
+        </div>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          id="refreshSearchHistoryButton"
+        >
+          <i class="fas fa-sync-alt" aria-hidden="true"></i>
+          再読み込み
+        </button>
+      </div>
+      <div class="search-history-list" id="search-history-list">
+        <!-- 履歴カードはJSで動的に挿入 -->
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button
+        type="button"
+        class="btn btn-outline"
+        id="closeSearchHistoryFooterButton"
+      >
+        閉じる
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- 中核検索式の編集モーダル（再確認を押すまで、確定済みの検索式 #search-formula には反映しない） -->
+<div
+  class="modal"
+  id="formulaEditorModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="formula-editor-modal-title"
+>
+  <div class="modal-content modal-content-lg">
+    <div class="modal-header">
+      <h3 id="formula-editor-modal-title">
+        <i class="fas fa-pen-to-square modal-title-icon" aria-hidden="true"></i>
+        中核検索式を編集
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeFormulaEditorModal"
+        aria-label="編集を破棄して閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <div class="formula-editor-label-row">
+          <label for="formula-editor-input">中核検索式</label>
+          <button
+            type="button"
+            class="formula-copy-icon-btn"
+            id="copyFormula"
+            title="中核検索式をコピー"
+            aria-label="中核検索式をコピー"
+          >
+            <i class="fas fa-copy" aria-hidden="true"></i>
+          </button>
+        </div>
+        <textarea
+          id="formula-editor-input"
+          class="form-control"
+          rows="8"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder='例: ("Stroke"[mh] OR stroke[tiab]) AND (gait[tiab] OR walking[tiab])'
+          data-modal-autofocus
+        ></textarea>
+        <p class="form-field-note">
+          <i class="fas fa-info-circle" aria-hidden="true"></i>
+          発行年・論文タイプ・全文フリーは、検索条件で選んだ内容が自動で追加されます。式に直接 <code>[dp]</code> 等の日付条件を書き込んだ場合のみ手編集が優先されます。
+        </p>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <button
+        type="button"
+        class="btn btn-outline"
+        id="cancelFormulaEditorButton"
+      >
+        キャンセル
+      </button>
+      <button type="button" class="btn btn-primary" id="countFormulaButton">
+        <i class="fas fa-calculator" aria-hidden="true"></i>
+        編集した検索式で件数再確認
+      </button>
+    </div>
+  </div>
+</div>

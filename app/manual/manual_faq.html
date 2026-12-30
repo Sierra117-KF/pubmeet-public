@@ -1,0 +1,85 @@
+<!-- よくある質問セクション -->
+<section class="section" id="faq">
+  <div class="section-header">
+    <h2><i class="fas fa-question-circle" aria-hidden="true"></i> よくある質問</h2>
+  </div>
+  <div class="section-content">
+    <div class="faq-item">
+      <button type="button" class="faq-question" aria-expanded="false">
+        <span>Q: APIキーは両方必要ですか？</span>
+      </button>
+      <div class="faq-answer">
+        <div class="faq-answer-inner">
+          <p>
+            A: どちらも必須ではありませんが、設定を推奨します。<strong>Gemini API キー</strong>が無いと、アプリ内での検索式の作成と「Geminiで絞る」などの調整は使えません。その場合は「<strong>チャットAIで作成</strong>」で、チャット AI の回答や自作の検索式を貼り付けて検索できます。<strong>NCBI API キー</strong>が無いと、Google の共有 IP アドレスからアクセスするため利用制限（HTTP 429）に掛かりやすくなります。無料で取得できるので、<strong>設定を強く推奨</strong>します。
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="faq-item">
+      <button type="button" class="faq-question" aria-expanded="false">
+        <span>Q: 翻訳すると元の英語アブストラクトは消えますか？</span>
+      </button>
+      <div class="faq-answer">
+        <div class="faq-answer-inner">
+          <p>
+            A: 消えません。日本語訳は別の列に保存され、英語の原文はそのまま残ります。詳細画面で原文と訳を並べて確認でき、引用出力にも英語原文が使われます。
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="faq-item">
+      <button type="button" class="faq-question" aria-expanded="false">
+        <span>Q: 「全文フリー」で検索したのに、リンク先が有料の論文が混じるのはなぜですか？</span>
+      </button>
+      <div class="faq-answer">
+        <div class="faq-answer-inner">
+          <p>
+            A: PubMed の「Free full text」は出版社サイト側で無料と登録された論文も含むため、公開終了や会員登録必須で有料画面へ遷移することがあります。確実に無料で読める論文だけに絞りたい場合は、検索条件の「全文フリーの有無」で「<strong>PMC全文公開のみ</strong>」を選んでください。
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="faq-item">
+      <button type="button" class="faq-question" aria-expanded="false">
+        <span>Q: 検索後にページを閉じてしまったら、再検索が必要ですか？</span>
+      </button>
+      <div class="faq-answer">
+        <div class="faq-answer-inner">
+          <p>
+            A: いいえ。直前の検索結果はスプレッドシートに残っているため、PubMed 検索ページの「<strong>一時保管を読み込む</strong>」ボタンを押せば（翻訳済みの訳も含めて）再表示できます。
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="faq-item">
+      <button type="button" class="faq-question" aria-expanded="false">
+        <span>Q: 一度に取得できる件数やシートの保存上限はありますか？</span>
+      </button>
+      <div class="faq-answer">
+        <div class="faq-answer-inner">
+          <p>
+            A: 1 回の検索（および関連論文探索）で取得できるのは最大 <strong>500 件</strong>、1 つのデータベースシートに保存できるのは最大 <strong>1,000 件</strong>です。1,000 件を超える場合は新しいシートを作成して分けて管理してください。
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="faq-item">
+      <button type="button" class="faq-question" aria-expanded="false">
+        <span>Q: アプリの修正や新機能は自動で反映されますか？</span>
+      </button>
+      <div class="faq-answer">
+        <div class="faq-answer-inner">
+          <p>
+            A: 自動で最新化されるのは AI モデルの一覧のみです。アプリ本体の更新があるとサイドメニューの「バージョン情報」に「更新あり」のバッジが表示されるので、案内に従って新しい配布版をコピーし、データベースシートを移行してください（詳しくは「初期設定 → 新しいバージョンへの移行」を参照）。
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

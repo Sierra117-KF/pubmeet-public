@@ -1,0 +1,70 @@
+<!-- 概要セクション -->
+<section class="section" id="overview">
+  <div class="section-header">
+    <h2><i class="fas fa-info-circle" aria-hidden="true"></i> はじめに</h2>
+  </div>
+  <div class="section-content">
+    <p>
+      PubMeet（パブミート）は、Google スプレッドシート上で使える医学研究者向けの PubMed 論文検索・管理ツールです。AI による検索式の作成・調整と、日本語での絞り込み・保存・整理・翻訳をひとつの画面で行えます。
+    </p>
+
+    <h3>主な機能</h3>
+    <div class="table-container">
+      <table class="feature-table">
+        <thead>
+          <tr>
+            <th>機能</th>
+            <th>できること</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><i class="fas fa-search" aria-hidden="true"></i> PubMed論文検索</td>
+            <td>
+              調べたいテーマの短い文章（推奨）やキーワードから AI が検索式を作成し、論文を取得する前にヒット件数や注意点を確認・調整できます。ChatGPT などのチャット AI で作った検索式や、自作の検索式も使えます。検索履歴からの復元や新着論文の確認、関連論文の探索にも対応しています。
+            </td>
+          </tr>
+          <tr>
+            <td><i class="fas fa-filter" aria-hidden="true"></i> 絞り込みと保存</td>
+            <td>
+              取得した論文をキーワード・研究デザイン・撤回状態などで即座に絞り込み、必要な論文だけにチェックを付けて保存できます。撤回済み論文の誤保存を防ぐ確認機能も備えています。
+            </td>
+          </tr>
+          <tr>
+            <td><i class="fas fa-database" aria-hidden="true"></i> データベース管理</td>
+            <td>
+              保存した論文（1 シート最大 1,000 件）の検索・並べ替え・他シートへの移動や削除、撤回情報の再確認、引用出力（RIS / BibTeX / Vancouver）、Excel / CSV ダウンロードを行えます。
+            </td>
+          </tr>
+          <tr>
+            <td><i class="fas fa-language" aria-hidden="true"></i> アブストラクト翻訳</td>
+            <td>
+              検索結果やデータベース内の英語アブストラクトを日本語にまとめて翻訳できます。英語の原文は残るため、詳細画面で原文と訳を並べて確認できます。
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="note">
+      <div class="note-title">利用に必要なもの</div>
+      <ul>
+        <li>Google アカウントと、コピーした PubMeet のスプレッドシート</li>
+        <li><strong>Gemini API キー（推奨）</strong>：アプリ内での検索式の作成・調整に使います。未設定でも「チャットAIで作成」で検索できます</li>
+        <li><strong>NCBI API キー（設定を強く推奨）</strong>：未設定でも動きますが、設定しないと利用制限に掛かりやすくなります（詳しくは「初期設定」を参照）</li>
+      </ul>
+      <p>
+        検索や翻訳などの処理中も画面右下の進捗カードを見ながら別のページを閲覧でき、必要に応じて中断することもできます。
+        検索・保存・翻訳などが終わると完了の通知が数秒間表示されます。「<strong>結果を見る</strong>」などの付いた通知を押すと、結果のある場所へ移動できます。
+      </p>
+    </div>
+
+    <div class="note">
+      <div class="note-title">動作環境</div>
+      <ul>
+        <li><strong>推奨環境</strong>：パソコンの Google Chrome（最新版）</li>
+        <li><strong>未確認</strong>：iPhone・iPad・Mac の Safari、Android の Chrome など。コピーや貼り付けのボタンが働かないときは、手で選択してコピー・貼り付けしてください</li>
+      </ul>
+    </div>
+  </div>
+</section>

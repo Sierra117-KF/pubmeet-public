@@ -1,0 +1,110 @@
+<!-- オーバーレイ（サイドバー外クリックで閉じる） -->
+<div class="sidebar-overlay" id="sidebarOverlay" aria-hidden="true"></div>
+
+<!-- 上部バー（モバイルのみ表示） -->
+<header class="mobile-header" id="mobileHeader">
+  <button
+    type="button"
+    class="mobile-header-toggle"
+    id="menuToggle"
+    aria-label="目次メニューを開く"
+    aria-controls="sidebar"
+    aria-expanded="false"
+  >
+    <i class="fas fa-bars" aria-hidden="true"></i>
+  </button>
+  <div class="mobile-header-text">
+    <div class="mobile-header-title">PubMeet マニュアル</div>
+    <div class="mobile-header-section" id="mobileCurrentSection">01 はじめに</div>
+  </div>
+</header>
+
+<!-- サイドバー -->
+<aside class="sidebar" id="sidebar" aria-label="マニュアルナビゲーション">
+  <div class="sidebar-header">
+    <div class="sidebar-header-top">
+      <div>
+        <div class="sidebar-brand">
+          <span class="sidebar-brand-icon" aria-hidden="true">
+            <i class="fas fa-book-medical"></i>
+          </span>
+          <h1>PubMeet</h1>
+        </div>
+        <p>マニュアル / User Guide</p>
+      </div>
+      <button
+        type="button"
+        class="sidebar-close-btn"
+        id="sidebarClose"
+        aria-label="目次メニューを閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+  </div>
+  <nav class="toc" aria-label="マニュアル目次">
+    <h2 class="toc-title">目次</h2>
+    <ul class="toc-list">
+      <li class="toc-item">
+        <a href="#overview" class="toc-link" data-num="01">
+          <i class="fas fa-info-circle" aria-hidden="true"></i>
+          <span>はじめに</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#setup" class="toc-link" data-num="02">
+          <i class="fas fa-cog" aria-hidden="true"></i>
+          <span>初期設定</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#search" class="toc-link" data-num="03">
+          <i class="fas fa-search" aria-hidden="true"></i>
+          <span>PubMed論文検索</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#selection" class="toc-link" data-num="04">
+          <i class="fas fa-filter" aria-hidden="true"></i>
+          <span>検索結果の絞り込みと保存</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#database" class="toc-link" data-num="05">
+          <i class="fas fa-database" aria-hidden="true"></i>
+          <span>データベース管理</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#tips" class="toc-link" data-num="06">
+          <i class="fas fa-lightbulb" aria-hidden="true"></i>
+          <span>活用のコツ</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#faq" class="toc-link" data-num="07">
+          <i class="fas fa-question-circle" aria-hidden="true"></i>
+          <span>よくある質問</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#troubleshooting" class="toc-link" data-num="08">
+          <i class="fas fa-wrench" aria-hidden="true"></i>
+          <span>トラブルシューティング</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#notices" class="toc-link" data-num="09">
+          <i class="fas fa-scale-balanced" aria-hidden="true"></i>
+          <span>免責事項と出典</span>
+        </a>
+      </li>
+      <li class="toc-item">
+        <a href="#license" class="toc-link" data-num="10">
+          <i class="fas fa-file-contract" aria-hidden="true"></i>
+          <span>ライセンス</span>
+        </a>
+      </li>
+    </ul>
+  </nav>
+</aside>

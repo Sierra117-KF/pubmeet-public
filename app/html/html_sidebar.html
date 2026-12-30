@@ -1,0 +1,50 @@
+<!-- サイドバー -->
+<div class="sidebar" id="sidebar">
+  <div class="sidebar-header">
+    <div class="sidebar-header-top">
+      <div>
+        <div class="sidebar-brand">
+          <span class="sidebar-brand-icon" aria-hidden="true">
+            <i class="fas fa-book-medical"></i>
+          </span>
+          <h1>PubMeet</h1>
+        </div>
+        <p>PubMed論文検索・管理</p>
+      </div>
+      <button
+        type="button"
+        class="sidebar-close-btn"
+        id="sidebarClose"
+        aria-label="サイドバーを閉じる"
+      >
+        <i class="fas fa-times"></i>
+      </button>
+    </div>
+  </div>
+  <nav class="nav-menu" aria-label="メインナビゲーション">
+    <a href="#" class="nav-item active" data-page="pubmed-search">
+      <i class="fas fa-search"></i>
+      PubMed検索
+    </a>
+    <a href="#" class="nav-item" data-page="database-view">
+      <i class="fas fa-database"></i>
+      データベース管理
+    </a>
+    <a href="#" class="nav-item" data-page="version-info" id="versionNavItem">
+      <i class="fas fa-code-branch"></i>
+      バージョン情報
+      <!-- 新しいバージョンがあるときだけ JS が表示する -->
+      <span class="nav-update-badge" id="versionUpdateBadge" hidden>更新あり</span>
+    </a>
+    <a href="#" class="nav-item" data-page="settings">
+      <i class="fas fa-cog"></i>
+      システム設定
+    </a>
+    <div class="nav-divider" role="separator"></div>
+    <a href="#" class="nav-item" id="manualLink">
+      <i class="fas fa-book-open"></i>
+      マニュアル
+      <i class="fas fa-external-link-alt nav-external-icon" aria-hidden="true"></i>
+    </a>
+  </nav>
+</div>

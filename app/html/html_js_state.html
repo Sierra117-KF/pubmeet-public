@@ -1,0 +1,156 @@
+<script>
+  // ============================================================
+  // html_js_state.html
+  // 責務: 複数の画面スクリプトで共有するフロントエンドの状態（window.PubMeetState）と、その所有権の表
+  //
+  // - ここに置くのは「2 つ以上のファイルが読む」状態だけ。1 ファイルだけで使う状態は、そのファイルの
+  //   IIFE 内のクロージャ変数にする（window に直接置かない）
+  // - 各状態の JSDoc の Write が、値を代入・中身を変更してよいファイル（Write オーナー）。それ以外のファイルは
+  //   読むだけにし、変更が必要なときはオーナーが window に公開している関数を呼ぶ
+  // - 各ファイルは IIFE の先頭で const appState = window.PubMeetState; として参照する。このオブジェクト自体は
+  //   差し替えない（プロパティだけを更新する）ので、どのファイルからも同じ値が見える
+  // - html_index.html で html_js_lib_* の直後、ほかの画面スクリプトより前に include する
+  // ============================================================
+  (function () {
+
+  window.PubMeetState = {
+    // ------------------------------------------------------------
+    // 検索ページ（html_js_search_*）
+    // ------------------------------------------------------------
+
+    /**
+     * 検索結果プレビューに表示中の論文一覧（段階実行の確定結果・eLink の結果・一時保管シートの読み込み）。
+     * Write: html_js_search_results（取得結果の反映・resetSearchResultsUI）
+     * Read: html_js_main（getPaperList）・html_js_search_formula（復元時に保存先を補うかの判定）・
+     *       html_js_search_pipeline（上書き確認の件数）・html_js_database（保存済み照合をやり直すかの判定）
+     * @type {Array<object>}
+     */
+    currentSearchResults: [],
+
+    /**
+     * 表示中の検索結果に対応する SearchID（PubMed_Output 差し替え検知に使う。無ければ ""）。
+     * Write: html_js_search_results（取得結果の反映・一時保管の復元・resetSearchResultsUI）
+     * Read: html_js_paper_modal（1 件対訳保存時の expectedSearchId と一時キャッシュのスコープ）
+     * @type {string}
+     */
+    currentSearchId: "",
+
+    /**
+     * 保存対象としてチェック ON になっている論文 No.（1 始まり）。
+     * Write: html_js_search_results（手動選択・一括選択・toggleCurrentPaperSelection・撤回論文の除外・resetSearchResultsUI での解除）
+     * Read: html_js_paper_modal（保存選択トグルボタンの表示）
+     * @type {Set<number>}
+     */
+    selectedPaperNos: new Set(),
+
+    /**
+     * DB ページでの削除・移動・シート削除などで、検索結果の保存済み照合が古くなったか。
+     * Write: html_js_search_results（invalidateSearchSavedPmids・照合の開始/完了・resetSearchResultsUI）
+     * Read: html_js_main（検索ページへ戻ったときに照合し直すかの判定）
+     * @type {boolean}
+     */
+    searchSavedPmidsDirty: false,
+
+    /**
+     * 件数確認済みの検索式プレビュー（applyFormulaWorkbenchState が組み立てる。null なら未確認）。
+     * Write: html_js_search_formula（ワークベンチの更新・件数確認の失敗・resetSearchUI）
+     * Read: html_js_search_pipeline（確定式実行で記録する検索モデルと effort）
+     * @type {object|null}
+     */
+    currentFormulaPreview: null,
+
+    // ------------------------------------------------------------
+    // データベースページ（html_js_database*）
+    // ------------------------------------------------------------
+
+    /**
+     * 読み込み済みの DB シートの論文一覧（loadDatabaseSheet の papers）。
+     * Write: html_js_database（loadDatabaseSheetByName・表示中のシートが一覧から消えたときのクリア）
+     * Read: html_js_main（getPaperList）・html_js_database_actions・html_js_database_export
+     * @type {Array<object>}
+     */
+    currentDatabasePapers: [],
+
+    /**
+     * currentDatabasePapers の読み込み元のシート名（未読み込みなら ""）。
+     * Write: html_js_database
+     * Read: html_js_paper_modal（出典バッジ）・html_js_search_pipeline（eLink 探索の保存先 DB の引き継ぎ）・
+     *       html_js_database_actions・html_js_database_export
+     * @type {string}
+     */
+    currentLoadedDatabaseSheet: "",
+
+    /**
+     * DB シート名の一覧（populateSheetSelects が受け取ったもの）。
+     * Write: html_js_database（populateSheetSelects）
+     * Read: html_js_database_actions（コピー/移動先の候補）
+     * @type {Array<string>}
+     */
+    databaseSheetNames: [],
+
+    /**
+     * DB 一覧の絞り込み・並べ替え条件。
+     * Write: html_js_database（絞り込み UI の変更・resetDatabaseFilterState）
+     * Read: html_js_database_export（表出力の並び順）
+     * @type {{query: string, yearFrom: string, yearTo: string, pubType: string, pmcOnly: boolean,
+     *   untranslatedOnly: boolean, retractionFilter: string, sortBy: string}}
+     */
+    dbFilterState: {
+      query: "",
+      yearFrom: "",
+      yearTo: "",
+      pubType: "",
+      pmcOnly: false,
+      untranslatedOnly: false,
+      retractionFilter: "",
+      sortBy: "no_asc",
+    },
+
+    /**
+     * 絞り込み後に DB 一覧へ表示している論文の添字（0 始まり・ソート済み）。
+     * Write: html_js_database（displayDatabasePapers・表示のクリア）
+     * Read: html_js_database_export（「表示中の論文」を対象にする出力）
+     * @type {Array<number>}
+     */
+    dbFilteredIndices: [],
+
+    /**
+     * DB 一覧でチェックした論文の添字（0 始まり）。
+     * Write: html_js_database（一覧のチェック・一括選択/解除・読み込み時の解除。論文の削除・移動の完了後は
+     *        html_js_database_actions が clearDatabaseSelection を呼んで外す）
+     * Read: html_js_database_actions（対象件数）・html_js_database_export（「選択中の論文」を対象にする出力）
+     * @type {Set<number>}
+     */
+    selectedDbPaperIndices: new Set(),
+
+    // ------------------------------------------------------------
+    // 両ページで共通（論文詳細モーダル・引用）
+    // ------------------------------------------------------------
+
+    /**
+     * 引用エクスポート・1 件引用コピー用の構造化書誌キャッシュ（PMID -> eFetch 書誌オブジェクト）。
+     * 取得した書誌を追記するだけのキャッシュで、オブジェクトの差し替え・削除はしない。
+     * Write（追記）: html_js_paper_modal（1 件引用コピー）・html_js_database_export（引用書誌の一括取得）
+     * @type {Object<string, object>}
+     */
+    citationMetadataCache: {},
+
+    /**
+     * 論文詳細モーダルに表示中の論文の、一覧内の添字（0 始まり。未表示なら -1）。
+     * DB の一覧は表示中に裏で再読み込みされてずれることがあるので、表示中の論文は window.getDisplayedPaper() で読む。
+     * Write: html_js_paper_modal（showPaperDetails・showNeighborPaper）
+     * Read: html_js_search_results（保存選択の切り替え）
+     * @type {number}
+     */
+    currentPaperIndex: -1,
+
+    /**
+     * 論文詳細モーダルに表示中の論文の一覧（"search" か "database"。未表示なら ""）。
+     * Write: html_js_paper_modal（showPaperDetails）
+     * Read: html_js_main（S キーの受け付け）・html_js_search_results・html_js_search_pipeline
+     * @type {string}
+     */
+    currentPaperSource: "",
+  };
+  })();
+</script>

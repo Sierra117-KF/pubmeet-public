@@ -1,0 +1,1247 @@
+<script>
+  // ============================================================
+  // html_js_main.html
+  // 責務: 共通ユーティリティ（エスケープ・URL 検証・論文一覧の切り替え・クリップボード・ダウンロード・
+  //       撤回/研究デザインのバッジ・論文カード）・ページ切り替え・モーダルのフォーカス閉じ込め・起動時の初期化
+  //       （通知・排他ジョブ・サーバー呼び出しは html_js_jobs.html）
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // --- 共通ユーティリティ関数 ---
+
+  /**
+   * HTML の特殊文字をエスケープする。
+   * 外部由来の文字列（論文データ、シート名、サーバーの message など）を
+   * innerHTML のテンプレートへ埋め込むときは必ずこれを通す。
+   * @param {any} value - エスケープする値（null / undefined は空文字になる）
+   * @returns {string} エスケープ済みの文字列
+   */
+  window.escapeHtml = function (value) {
+    if (value === null || value === undefined) return "";
+    return String(value).replace(/[&<>"']/g, function (ch) {
+      return {
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
+      }[ch];
+    });
+  };
+
+  /**
+   * リンク先として安全な URL だけを返す。
+   * http: / https: 以外（javascript: や data: など）は空文字を返す。
+   * innerHTML に埋め込むときは、戻り値をさらに escapeHtml に通す。
+   * @param {any} url - 検査する URL
+   * @returns {string} 安全な URL、または空文字
+   */
+  window.safeUrl = function (url) {
+    if (url === null || url === undefined) return "";
+    const trimmed = String(url).trim();
+    return /^https?:\/\//i.test(trimmed) ? trimmed : "";
+  };
+
+  /**
+   * 指定ページが表示中か（バックグラウンド完了時に強制遷移・強制スクロールを避ける判定に使う）
+   * @param {string} pageId - "pubmed-search" | "database-view" | "settings"
+   * @returns {boolean}
+   */
+  window.isPageActive = function (pageId) {
+    const page = document.getElementById(pageId);
+    return !!(page && page.classList.contains("active"));
+  };
+
+  /**
+   * 論文詳細モーダルの前後移動で使う一覧を返す
+   * @param {string} source - "search"（検索結果）か "database"（DB 読み込み）
+   * @returns {Array<object>}
+   */
+  window.getPaperList = function (source) {
+    if (source === "search") return appState.currentSearchResults;
+    if (source === "database") return appState.currentDatabasePapers;
+    return [];
+  };
+
+  /**
+   * 論文オブジェクトに有効な PMC URL があるか判定する
+   * @param {object} paper
+   * @returns {boolean}
+   */
+  window.hasPmcFullText = function (paper) {
+    return !!(paper && window.safeUrl(paper["PMC URL"]));
+  };
+
+  /** コピー完了をボタンに出しておく時間 */
+  const COPY_FEEDBACK_MS = 2000;
+  /** 読み上げ用の文を入れるまでの間（消した直後に同じ文を入れると、変化とみなされず読み上げられないことがある） */
+  const COPY_ANNOUNCE_DELAY_MS = 100;
+  /** コピー完了を表示中のボタン（{ button, mark, timers }。同時に 1 つだけ） */
+  let activeCopyFeedback = null;
+
+  /** ボタンのコピー完了表示を元に戻す（コピーの対象が変わったときは、時間を待たずに呼ぶ。モーダルを閉じたときは自動で呼ばれる） */
+  window.clearCopyFeedback = function () {
+    if (!activeCopyFeedback) return;
+    const { button, mark, timers } = activeCopyFeedback;
+    activeCopyFeedback = null;
+    timers.forEach(clearTimeout);
+    mark.remove();
+    button.classList.remove("is-copied");
+    button.style.minWidth = "";
+    const announcer = document.getElementById("copyAnnouncer");
+    if (announcer) announcer.textContent = "";
+  };
+
+  /**
+   * 押したボタン自体を、少しの間「コピーしました」の表示に変える
+   * 元の中身は CSS で隠すだけにする（表示中にほかの処理がラベルを書き換えても、戻したときに正しい）
+   * @param {HTMLElement} button
+   */
+  function showCopyFeedback(button) {
+    window.clearCopyFeedback();
+    // 元のラベルのほうが長いボタンが縮まないよう、今の幅を下限にする
+    button.style.minWidth = button.offsetWidth + "px";
+    const mark = document.createElement("span");
+    mark.className = "copy-feedback";
+    mark.innerHTML =
+      '<i class="fas fa-check" aria-hidden="true"></i><span>コピーしました</span>';
+    button.appendChild(mark);
+    button.classList.add("is-copied");
+    activeCopyFeedback = {
+      button: button,
+      mark: mark,
+      timers: [
+        setTimeout(function () {
+          const announcer = document.getElementById("copyAnnouncer");
+          if (announcer) announcer.textContent = "コピーしました";
+        }, COPY_ANNOUNCE_DELAY_MS),
+        setTimeout(window.clearCopyFeedback, COPY_FEEDBACK_MS),
+      ],
+    };
+  }
+
+  /**
+   * テキストをクリップボードへコピーする（Clipboard API 優先、iframe 制限時は execCommand へフォールバック）
+   * @param {string} text - コピーする文字列
+   * @param {object} [opts]
+   * @param {string} [opts.label="テキスト"] - 通知メッセージ用の対象名
+   * @param {HTMLInputElement|HTMLTextAreaElement} [opts.fallbackInput] - 既存の入力要素がある場合に利用
+   *   （閉じた <details> の中など、フォーカスできない要素を渡すと旧方式のコピーが必ず失敗する）
+   * @param {HTMLElement} [opts.feedbackButton] - 押したボタン。渡すと、成功は通知ではなくこのボタンに出す
+   *   （コピーした時点でボタンが画面に無ければ通知に出す。失敗は必ず通知に出す）
+   * @param {string} [opts.successMessage] - 成功時の通知の本文（省略時は label から作る）
+   * @param {string} [opts.failureMessage] - 失敗時の通知の本文（省略時は label から作る）
+   * @param {function(): void} [opts.onSuccess] - 成功を伝えた後の処理
+   * @param {function(): void} [opts.onFailure] - 失敗の通知を出した後の処理
+   *   （一時要素の後始末とフォーカスの復帰が済んでから呼ぶので、ここで別の要素へフォーカスしてよい）
+   */
+  window.copyTextToClipboard = function (text, opts) {
+    const o = opts || {};
+    const label = o.label || "テキスト";
+    if (!text) {
+      window.showToast("info", "情報", `コピーする${label}がありません。`);
+      return;
+    }
+    const notifySuccess = function () {
+      if (isElementShown(o.feedbackButton)) {
+        showCopyFeedback(o.feedbackButton);
+      } else {
+        window.showToast(
+          "success",
+          "コピー完了",
+          o.successMessage || `${label}をクリップボードにコピーしました。`,
+        );
+      }
+      if (typeof o.onSuccess === "function") o.onSuccess();
+    };
+    const notifyFailure = function () {
+      window.showToast(
+        "error",
+        "コピー失敗",
+        o.failureMessage ||
+          `${label}のコピーに失敗しました。手動で選択してコピーしてください。`,
+      );
+      if (typeof o.onFailure === "function") o.onFailure();
+    };
+    const fallbackCopy = function () {
+      let copied = false;
+      let tempTextarea = null;
+      const prevActive = !o.fallbackInput ? document.activeElement : null;
+      try {
+        const target = o.fallbackInput || document.createElement("textarea");
+        if (!o.fallbackInput) {
+          tempTextarea = target;
+          tempTextarea.value = text;
+          tempTextarea.setAttribute("readonly", "");
+          // 詳細モーダルからのコピーでも、フォーカス閉じ込めがこの一時要素からフォーカスを奪わないようにする
+          tempTextarea.setAttribute("data-modal-focus-exempt", "");
+          tempTextarea.style.position = "fixed";
+          tempTextarea.style.opacity = "0";
+          tempTextarea.style.pointerEvents = "none";
+          document.body.appendChild(tempTextarea);
+        }
+        target.focus();
+        target.select();
+        copied = document.execCommand("copy");
+      } catch (err) {
+        console.error("コピーに失敗しました:", err);
+      } finally {
+        if (tempTextarea && tempTextarea.parentNode) {
+          tempTextarea.parentNode.removeChild(tempTextarea);
+          // 一時要素を削除するとフォーカスが document.body へ落ちるため、元のボタン等へ戻す
+          if (
+            prevActive &&
+            prevActive !== document.body &&
+            prevActive.isConnected &&
+            isElementShown(prevActive)
+          ) {
+            focusWithoutScroll(prevActive);
+          }
+        }
+      }
+      if (copied) {
+        notifySuccess();
+      } else {
+        notifyFailure();
+      }
+    };
+
+    if (
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      navigator.clipboard.writeText(text).then(notifySuccess, fallbackCopy);
+    } else {
+      fallbackCopy();
+    }
+  };
+
+  /**
+   * Blob をファイルとしてダウンロードさせる（URL.createObjectURL + <a download>）
+   * GAS の HtmlService の iframe ではダウンロードが許可されているが、ブラウザ設定などで抑止される場合に備え、
+   * 呼び出し側はクリップボードコピーなどの代替手段を案内すること。
+   * 大きなファイルでも読み出し前に URL が無効にならないよう、解放は 30 秒後に行う。
+   * @param {Blob} blob - 保存するデータ
+   * @param {string} filename - 保存ファイル名
+   * @returns {boolean} ダウンロードを開始できたら true（例外が出たら false）
+   */
+  window.downloadBlobFile = function (blob, filename) {
+    try {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.rel = "noopener";
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () {
+        URL.revokeObjectURL(url);
+      }, 30000);
+      return true;
+    } catch (err) {
+      console.error("ファイルのダウンロードに失敗しました:", err);
+      return false;
+    }
+  };
+
+  /**
+   * 撤回ステータス表示用のバッジ HTML を生成する（カード表示用）
+   * 確認済み・異常なし（verified_clear）のときは空文字を返し、カード上を簡潔に保つ。
+   * @param {any} status - PM_RetractionStatus
+   * @param {any} checkedAt - PM_RetractionCheckedAt
+   * @returns {string}
+   */
+  window.renderRetractionBadgeHtml = function (status, checkedAt) {
+    const state = window.resolveRetractionDisplayState(status, checkedAt);
+    if (state === "retracted") {
+      return `<span class="paper-badge paper-badge--retracted"><i class="fas fa-exclamation-triangle" aria-hidden="true"></i> 撤回済み（Retracted）</span>`;
+    }
+    if (state === "concern") {
+      return `<span class="paper-badge paper-badge--concern"><i class="fas fa-exclamation-circle" aria-hidden="true"></i> 懸念表明あり</span>`;
+    }
+    if (state === "retraction_notice") {
+      return `<span class="paper-badge paper-badge--notice"><i class="fas fa-info-circle" aria-hidden="true"></i> 撤回通知</span>`;
+    }
+    if (state === "unverified") {
+      return `<span class="paper-badge paper-badge--unverified" title="撤回情報が未確認です。DB画面の「撤回情報を最新化」で確認できます">撤回未確認</span>`;
+    }
+    return "";
+  };
+
+  /**
+   * 研究デザインバッジ群の HTML を生成する
+   * @param {any} pubTypesStr - PM_PubTypes（"; " 区切り文字列）
+   * @returns {string}
+   */
+  window.renderPubTypeBadgesHtml = function (pubTypesStr) {
+    const categories = window.classifyPublicationTypes(pubTypesStr);
+    return categories
+      .map(function (cat) {
+        return `<span class="paper-badge paper-badge--pubtype">${window.escapeHtml(cat)}</span>`;
+      })
+      .join("");
+  };
+
+  /**
+   * 論文カード要素（.paper-item）を生成する（検索結果・データベース一覧で共通利用）
+   * @param {object} paper - 論文オブジェクト
+   * @param {object} options
+   * @param {number} options.index - 元配列内の添字（0 始まり）
+   * @param {string|number} options.paperNumber - カード左上に表示する番号（例: 1）
+   * @param {number} [options.displayPos=0] - 表示順（スタッガードアニメーション遅延用）
+   * @param {boolean} [options.isSaved=false] - 選択中 DB に保存済みか（検索画面用）
+   * @param {boolean} [options.showCheckbox=false] - 個別操作・選択用チェックボックスを表示するか
+   * @param {boolean} [options.isChecked=false] - チェックボックス初期選択状態
+   * @param {boolean} [options.showSearchKeyword=false] - 検索ワードメタ項目を含めるか（DB画面用）
+   * @param {string} [options.paperNoAttr] - data-paper-no 属性に付与する値
+   * @returns {HTMLDivElement}
+   */
+  window.createPaperCardElement = function (paper, options) {
+    const opts = options || {};
+    const p = paper || {};
+    const index = opts.index;
+    const displayNo =
+      opts.paperNumber !== undefined &&
+      opts.paperNumber !== null &&
+      opts.paperNumber !== ""
+        ? String(opts.paperNumber)
+        : String(index + 1);
+    const pmcUrl = window.safeUrl(p["PMC URL"]);
+    const hasPmc = !!pmcUrl;
+    const retractionState = window.resolveRetractionDisplayState(
+      p.PM_RetractionStatus,
+      p.PM_RetractionCheckedAt,
+    );
+
+    const checkboxHtml = opts.showCheckbox
+      ? `<label class="paper-select-label" title="この論文を選択"><input type="checkbox" class="paper-select-checkbox" data-index="${index}" ${opts.isChecked ? "checked" : ""} aria-label="論文 #${window.escapeHtml(displayNo)} を選択" /></label>`
+      : "";
+
+    const savedBadgeHtml = opts.isSaved
+      ? `<span class="paper-badge paper-badge--saved"><i class="fas fa-bookmark" aria-hidden="true"></i> 保存済み</span>`
+      : "";
+
+    const retractionBadgeHtml = window.renderRetractionBadgeHtml(
+      p.PM_RetractionStatus,
+      p.PM_RetractionCheckedAt,
+    );
+    const pubTypeBadgesHtml = window.renderPubTypeBadgesHtml(p.PM_PubTypes);
+    const badgesRowContent =
+      retractionBadgeHtml + savedBadgeHtml + pubTypeBadgesHtml;
+    const badgesRowHtml = badgesRowContent
+      ? `<div class="paper-badges-row">${badgesRowContent}</div>`
+      : "";
+
+    const rawKeyword =
+      opts.showSearchKeyword && p.SearchKeyword
+        ? String(p.SearchKeyword).trim()
+        : "";
+    const keywordMetaHtml = rawKeyword
+      ? `<span class="paper-meta-item paper-meta-keyword"><i class="fas fa-tag" aria-hidden="true"></i>${window.escapeHtml(rawKeyword)}</span>`
+      : "";
+
+    const pmcActionHtml = hasPmc
+      ? `<a href="${window.escapeHtml(pmcUrl)}" target="_blank" rel="noopener noreferrer" class="paper-ext-link paper-ext-link--sm paper-pmc-link"><i class="fas fa-book-open" aria-hidden="true"></i><span>PMCで全文を読む</span><i class="fas fa-arrow-up-right-from-square paper-ext-arrow" aria-hidden="true"></i></a>`
+      : "";
+
+    const paperElement = document.createElement("div");
+    paperElement.className = "paper-item";
+    if (retractionState === "retracted") paperElement.classList.add("is-retracted");
+    else if (retractionState === "concern") paperElement.classList.add("is-concern");
+    if (opts.isSaved) paperElement.classList.add("is-saved");
+    if (opts.isChecked) paperElement.classList.add("is-checked");
+    if (opts.paperNoAttr !== undefined && opts.paperNoAttr !== null) {
+      paperElement.setAttribute("data-paper-no", String(opts.paperNoAttr));
+    }
+    paperElement.setAttribute("data-has-pmc", hasPmc ? "1" : "0");
+    paperElement.setAttribute("data-retraction-state", retractionState);
+    paperElement.innerHTML = `
+      <div class="paper-item-header">
+        ${checkboxHtml}
+        <span class="paper-number">#${window.escapeHtml(displayNo)}</span>
+        <div class="paper-title">${window.escapeHtml(p.Title || "タイトルなし")}</div>
+      </div>
+      ${badgesRowHtml}
+      <div class="paper-meta">
+        <span class="paper-meta-item paper-meta-authors"><i class="fas fa-user" aria-hidden="true"></i>${window.escapeHtml(p.Authors || "著者不明")}</span>
+        <span class="paper-meta-item"><i class="fas fa-book" aria-hidden="true"></i>${window.escapeHtml(p.Journal || "ジャーナル不明")}</span>
+        <span class="paper-meta-item"><i class="fas fa-calendar-alt" aria-hidden="true"></i>${window.escapeHtml(p["Publication Year"] || "年不明")}</span>
+        ${keywordMetaHtml}
+      </div>
+      <div class="paper-abstract"></div>
+      <div class="paper-item-actions">
+        ${pmcActionHtml}
+        <button type="button" class="btn btn-outline btn-sm expand-btn" data-index="${index}">
+          <i class="fas fa-eye" aria-hidden="true"></i> 詳細を見る
+        </button>
+      </div>
+    `;
+    window.updatePaperCardAbstract(paperElement, p);
+    paperElement.style.animationDelay =
+      Math.min(opts.displayPos || 0, 12) * 0.03 + "s";
+    return paperElement;
+  };
+
+  /**
+   * 論文カード（.paper-item）の抜粋を、論文オブジェクトの現在の値に合わせて書き換える。
+   * カードの生成時と、検索結果の一括翻訳で訳が届いたときのその場での更新で、同じ決め方を使うため。
+   * 抜粋は保存済みの日本語訳があれば訳を出す（日本語で流し読むのが翻訳の目的。原文は詳細モーダルで見る）。
+   * 外部由来の文字列なので textContent で入れる（innerHTML は使わない）。
+   * @param {HTMLElement} cardEl - createPaperCardElement が返したカード要素
+   * @param {object} paper - 論文オブジェクト
+   */
+  window.updatePaperCardAbstract = function (cardEl, paper) {
+    if (!cardEl) return;
+    const abstractEl = cardEl.querySelector(".paper-abstract");
+    if (!abstractEl) return;
+    const p = paper || {};
+    const rawAbstract =
+      window.getSavedAbstractTranslation(p) ||
+      window.normalizeDisplayAbstract(p.Abstract);
+    abstractEl.textContent = rawAbstract || "アブストラクトなし";
+    abstractEl.classList.toggle("is-empty", !rawAbstract);
+  };
+
+  /**
+   * スマホ用の画面下の操作バー（.mobile-action-bar）を用意する。
+   * 選択が 1 件以上あり、元のボタン（anchor）が上部バーの裏か画面の上へ隠れたときだけ表示する。
+   * IntersectionObserver は、一度に大きくスクロールして元のボタンが画面を飛び越えると通知が来ないので使わない。
+   * @param {HTMLElement|null} bar - .mobile-action-bar
+   * @param {HTMLElement|null} anchor - 元のボタン（見えている間はバーを出さない）
+   * @returns {{ setCount: function(number): void }} 選択件数が変わるたびに setCount を呼ぶ
+   */
+  window.createMobileActionBar = function (bar, anchor) {
+    const header = document.getElementById("mobileHeader");
+    let count = 0;
+    let rafId = null;
+    function sync() {
+      rafId = null;
+      if (!bar || !anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      // 上部バーが無い幅では display: none なので下端は 0 になる
+      const visibleTop = header ? header.getBoundingClientRect().bottom : 0;
+      // 別ページへの切り替えや結果のクリアで消えたとき（高さ 0）は「隠れた」に数えない
+      const isAnchorPassed = rect.height > 0 && rect.bottom <= visibleTop;
+      bar.hidden = !(count > 0 && isAnchorPassed);
+      document.documentElement.classList.toggle(
+        "has-mobile-action-bar",
+        !!document.querySelector(".mobile-action-bar:not([hidden])"),
+      );
+    }
+    function scheduleSync() {
+      if (rafId === null) rafId = window.requestAnimationFrame(sync);
+    }
+    window.addEventListener("scroll", scheduleSync, { passive: true });
+    window.addEventListener("resize", scheduleSync);
+    // スクロールしなくても、上にあるパネルの開閉や結果のクリアで元のボタンの位置は変わる
+    if (typeof ResizeObserver === "function" && anchor) {
+      const observer = new ResizeObserver(scheduleSync);
+      observer.observe(anchor);
+      const mainContent = document.querySelector(".main-content");
+      if (mainContent) observer.observe(mainContent);
+    }
+    return {
+      setCount: function (nextCount) {
+        count = nextCount;
+        scheduleSync();
+      },
+    };
+  };
+
+  /**
+   * html_index.html の #initial-state に埋め込まれた初期データを読む
+   * @returns {object|null} getInitialAppState() の戻り値。無い・壊れているときは null
+   */
+  function readInitialState() {
+    const el = document.getElementById("initial-state");
+    if (!el || !el.dataset.state) return null;
+    try {
+      return JSON.parse(el.dataset.state);
+    } catch (e) {
+      console.error("初期データの解析に失敗:", e);
+      return null;
+    }
+  }
+
+  /** data-page 属性 → 表示名のマッピング */
+  const APP_PAGE_TITLES = {
+    "pubmed-search": "PubMed論文検索",
+    "database-view": "データベース管理",
+    settings: "システム設定",
+    "version-info": "バージョン情報",
+  };
+
+  /** モバイル用サイドバーを閉じる（DOMContentLoaded 外の navigateToPage からも利用） */
+  function closeAppSidebar() {
+    const sidebar = document.getElementById("sidebar");
+    const sidebarOverlay = document.getElementById("sidebarOverlay");
+    if (sidebar) sidebar.classList.remove("open");
+    if (sidebarOverlay) sidebarOverlay.classList.remove("active");
+  }
+
+  /**
+   * 指定ページへ切り替える（他モジュールから呼ばれるため DOMContentLoaded の外で公開）
+   * @param {string} targetPage - "pubmed-search" | "database-view" | "settings"
+   * @param {object} [opts]
+   * @param {boolean} [opts.skipSheetList] - DB ページでシート一覧を取り直さない（呼び出し側が取り直すとき）
+   */
+  window.navigateToPage = function (targetPage, opts) {
+    if (!targetPage) return;
+    const navItems = document.querySelectorAll(".nav-item[data-page]");
+    const pages = document.querySelectorAll(".page");
+    const mobilePageTitle = document.getElementById("mobilePageTitle");
+
+    navItems.forEach((nav) => {
+      nav.classList.toggle(
+        "active",
+        nav.getAttribute("data-page") === targetPage,
+      );
+    });
+
+    pages.forEach((page) => {
+      if (page.id === targetPage) {
+        page.classList.add("active");
+        // 非表示から表示へ切り替えたページのセクションを確実に可視状態にする
+        page.querySelectorAll(".section").forEach((sec) => {
+          sec.classList.add("is-visible");
+        });
+      } else {
+        page.classList.remove("active");
+      }
+    });
+    window.scrollTo({ top: 0, behavior: "instant" });
+
+    // 上部バーのページ名を更新
+    if (mobilePageTitle && APP_PAGE_TITLES[targetPage]) {
+      mobilePageTitle.textContent = APP_PAGE_TITLES[targetPage];
+    }
+
+    // スマホ表示時はメニューを閉じる
+    if (window.innerWidth <= 768) {
+      closeAppSidebar();
+    }
+
+    // ページ切り替え時の初期化処理
+    // （クライアント側の関数名は refresh〜 にして、同名のサーバー関数と区別している）
+    if (targetPage === "settings") {
+      if (
+        typeof window.hasModelCatalog === "function" &&
+        !window.hasModelCatalog()
+      ) {
+        window.refreshModelCatalog();
+      } else {
+        window.refreshSettings();
+      }
+    } else if (targetPage === "version-info") {
+      // 6 時間の TTL 内ならサーバーは通信せず保存済みのバージョン情報で答えるので、開くたびに呼んでよい
+      if (typeof window.syncAppVersionInBackground === "function") {
+        window.syncAppVersionInBackground();
+      }
+    } else if (targetPage === "database-view") {
+      if (!(opts && opts.skipSheetList)) window.refreshDatabaseSheets();
+    } else if (targetPage === "pubmed-search") {
+      if (
+        appState.searchSavedPmidsDirty &&
+        typeof window.refreshSavedPmidsForSelectedSheet === "function"
+      ) {
+        window.refreshSavedPmidsForSelectedSheet();
+      }
+    }
+  };
+
+  /** 完了通知の行き先（showToast の destination.place）→ ページとスクロール先 */
+  const NOTICE_DESTINATIONS = {
+    formula: { page: "pubmed-search", sectionId: "formula-section" },
+    results: { page: "pubmed-search", sectionId: "results-section" },
+    database: { page: "database-view", sectionId: "db-workspace-section" },
+  };
+
+  /**
+   * 完了通知を押したときに、結果のある場所へ移動する（処理の完了だけでは移動しない。利用者が押したときだけ呼ぶ）
+   * 論文詳細は閉じて移動する。ほかのモーダルは入力や確認の途中なので、内容を失わないよう移動しない。
+   * @param {object} destination
+   * @param {string} destination.place - "formula"（検索式）| "results"（検索結果）| "database"（DB シート）
+   * @param {string} [destination.sheet] - place が "database" のときに開くシート名
+   * @param {boolean} [destination.reload] - そのシートを表示中でも読み直すか（論文を足した後など）
+   * @returns {boolean} 移動したら true
+   */
+  window.openNoticeDestination = function (destination) {
+    const d = destination || {};
+    const target = NOTICE_DESTINATIONS[d.place];
+    if (!target) return false;
+
+    const openModals = Array.from(document.querySelectorAll(".modal.show"));
+    if (openModals.some((modal) => modal.id !== "paperModal")) return false;
+    openModals.forEach((modal) => {
+      modal.classList.remove("show");
+      // 監視の通知を待つとスクロールの後にフォーカスが戻るので、ここで先に済ませる（フォーカスは移動先に置く）
+      window.syncModalFocusTrap(modal, { skipFocusRestore: true });
+    });
+
+    const isSamePage = window.isPageActive(target.page);
+    const opensSheet = d.place === "database" && !!d.sheet;
+    if (isSamePage) {
+      closeAppSidebar();
+    } else {
+      // シートを開くときの一覧の取り直しは openDatabaseSheetView に任せる（二重に取得しない）
+      window.navigateToPage(target.page, { skipSheetList: opensSheet });
+    }
+    if (opensSheet) {
+      window.openDatabaseSheetView(d.sheet, {
+        reload: !!d.reload,
+        refreshList: !isSamePage,
+      });
+    }
+
+    const section = document.getElementById(target.sectionId);
+    if (section) {
+      const prefersReducedMotion =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      section.scrollIntoView({
+        behavior: isSamePage && !prefersReducedMotion ? "smooth" : "instant",
+        block: "start",
+      });
+      // 押したボタンは通知ごと消えるので、キーボード操作の続きが移動先から始まるようにする
+      section.setAttribute("tabindex", "-1");
+      focusWithoutScroll(section);
+    }
+    return true;
+  };
+
+  // ============================================================
+  // モーダルのフォーカス閉じ込めと背景スクロールの固定
+  // ============================================================
+  // モーダルは `.modal` に `show` クラスを付け外しして開閉する（15 個、開閉箇所は 40 か所以上）。
+  // 開閉関数ごとに呼び出しを足すと漏れるため、initModalFocusTrap() が各 `.modal` の class 変化を
+  // MutationObserver で監視し、開閉のたびに syncModalFocusTrap() を呼ぶ。× ボタン・フッターの
+  // キャンセル・背景クリック・Esc・処理完了後の自動クローズのどの経路でも同じ処理が走る。
+
+  /** Tab で止まり得る要素（表示・有効状態は collectModalTabbables で絞る） */
+  const MODAL_FOCUSABLE_SELECTOR = [
+    "a[href]",
+    "button:not([disabled])",
+    'input:not([disabled]):not([type="hidden"])',
+    "select:not([disabled])",
+    "textarea:not([disabled])",
+    '[tabindex]:not([tabindex="-1"])',
+    '[contenteditable="true"]',
+  ].join(",");
+
+  /** 開いているモーダルの積み重ね（末尾が最前面）。各要素は { modal, returnTarget } */
+  const modalFocusStack = [];
+  /** 直近にフォーカスされた要素の履歴（新しい順）。開く前の要素を探すのに使う */
+  const recentFocusHistory = [];
+
+  /** 要素が画面上に表示されているか（display:none・visibility:hidden/collapse・inert を除く） */
+  function isElementShown(el) {
+    if (!el || !el.isConnected) return false;
+    if (typeof el.closest === "function" && el.closest("[inert]")) return false;
+    if (el.getClientRects().length === 0) return false;
+    const style = window.getComputedStyle(el);
+    return style.visibility !== "hidden" && style.visibility !== "collapse";
+  }
+
+  /** Tab キーで止まり得る要素か（表示中で、負の tabindex や fieldset[disabled] 等の無効状態ではない） */
+  function isElementTabbable(el) {
+    if (!isElementShown(el)) return false;
+    if (typeof el.tabIndex === "number" && el.tabIndex < 0) return false;
+    if (typeof el.matches === "function") {
+      try {
+        if (el.matches(":disabled")) return false;
+      } catch (e) {
+        // :disabled 未対応環境は無視
+      }
+    }
+    return true;
+  }
+
+  /**
+   * モーダル内で Tab が止まる要素を DOM 順に集める
+   * 判定（同名ラジオは 1 つにまとめる）は html_js_lib_core の pickTabbableIndices に任せる。
+   * @param {Element} modal - `.modal` 要素
+   * @returns {Element[]}
+   */
+  function collectModalTabbables(modal) {
+    const candidates = Array.prototype.filter.call(
+      modal.querySelectorAll(MODAL_FOCUSABLE_SELECTOR),
+      isElementTabbable,
+    );
+    const descriptors = candidates.map(function (el) {
+      const isRadio =
+        el.tagName === "INPUT" && String(el.type).toLowerCase() === "radio";
+      return {
+        radioName: isRadio && el.name ? el.name : "",
+        checked: isRadio ? !!el.checked : false,
+      };
+    });
+    return window.pickTabbableIndices(descriptors).map(function (idx) {
+      return candidates[idx];
+    });
+  }
+
+  /** フォーカスを当てる（スクロール位置を動かさない） */
+  function focusWithoutScroll(el) {
+    if (!el || typeof el.focus !== "function") return false;
+    try {
+      el.focus({ preventScroll: true });
+    } catch (e) {
+      el.focus();
+    }
+    return document.activeElement === el;
+  }
+
+  /**
+   * モーダルを開いた直後の初期フォーカス
+   * `data-modal-autofocus` を付けた要素があればそれを、無ければ最初の操作要素を選ぶ。
+   * 操作要素が 1 つも無いときはモーダル本体（.modal-content）にフォーカスを置く。
+   */
+  function focusModalInitial(modal) {
+    const preferred = modal.querySelector("[data-modal-autofocus]");
+    if (preferred && isElementShown(preferred) && focusWithoutScroll(preferred)) {
+      return;
+    }
+    const tabbables = collectModalTabbables(modal);
+    if (tabbables.length > 0 && focusWithoutScroll(tabbables[0])) return;
+    focusModalContainer(modal);
+  }
+
+  /** モーダル本体にフォーカスを置く（操作要素が無いときの退避先） */
+  function focusModalContainer(modal) {
+    const container = modal.querySelector(".modal-content") || modal;
+    if (!container.hasAttribute("tabindex")) {
+      container.setAttribute("tabindex", "-1");
+    }
+    focusWithoutScroll(container);
+  }
+
+  /** 開く前のフォーカス先を履歴から探す（そのモーダル自身の中の要素は除く） */
+  function findReturnTarget(modal) {
+    const active = document.activeElement;
+    if (active && active !== document.body && !modal.contains(active)) {
+      return active;
+    }
+    // 開く関数が同期的にモーダル内の入力欄へフォーカスした場合は、履歴をさかのぼる
+    for (let i = 0; i < recentFocusHistory.length; i++) {
+      const el = recentFocusHistory[i];
+      if (el && el.isConnected && !modal.contains(el)) return el;
+    }
+    return null;
+  }
+
+  /**
+   * 背景（ページ本体）のスクロールを固定・解除する
+   * スクロールバーが消えて画面幅が広がり、レイアウトが横にずれるのを防ぐため、
+   * 消えるスクロールバーの幅を CSS 変数 --modal-scrollbar-gap に入れて余白で埋める。
+   */
+  function setBackgroundScrollLocked(locked) {
+    const root = document.documentElement;
+    if (locked) {
+      if (root.classList.contains("is-modal-open")) return;
+      const gap = Math.max(0, window.innerWidth - root.clientWidth);
+      root.style.setProperty("--modal-scrollbar-gap", gap + "px");
+      root.classList.add("is-modal-open");
+    } else {
+      root.classList.remove("is-modal-open");
+      root.style.removeProperty("--modal-scrollbar-gap");
+    }
+  }
+
+  /** 最前面のモーダル（無ければ null） */
+  function getTopModal() {
+    return modalFocusStack.length > 0
+      ? modalFocusStack[modalFocusStack.length - 1].modal
+      : null;
+  }
+
+  /**
+   * 積み重ねを最新化したうえで、現在表示中の最前面モーダルを返す（無ければ null）
+   * MutationObserver の通知前や未登録の .modal.show がある場合も拾う。
+   */
+  function findTopOpenModal() {
+    reconcileModalStack(null);
+    const stackedTop = getTopModal();
+    if (stackedTop) return stackedTop;
+    return (
+      document.querySelector(".modal-elevated.show") ||
+      document.querySelector(".modal.show")
+    );
+  }
+
+  /**
+   * モーダルの表示状態（`show` クラスの有無）に合わせて、フォーカス閉じ込めと背景スクロールの固定を切り替える
+   * 開いたとき: 開く前の要素を覚え、モーダル内へフォーカスを移し、背景のスクロールを止める。
+   * 閉じたとき: 最前面だったなら開く前の要素へフォーカスを戻し、全部閉じたら背景のスクロールを戻す。
+   * 通常は initModalFocusTrap の監視から自動で呼ばれるので、開閉関数から呼ぶ必要は無い。
+   * @param {Element} modal - `.modal` 要素
+   * @param {{ skipFocusRestore?: boolean }} [opts] - skipFocusRestore: 閉じたときにフォーカスを戻さない
+   *   （閉じた直後に呼び出し側が別の要素へフォーカスした場合。監視の通知より先にそれを検知したときに使う）
+   */
+  window.syncModalFocusTrap = function (modal, opts) {
+    if (!modal || !modal.classList) return;
+    const o = opts || {};
+    const isOpen = modal.classList.contains("show");
+    const idx = modalFocusStack.findIndex(function (entry) {
+      return entry.modal === modal;
+    });
+
+    if (isOpen) {
+      if (idx !== -1) return;
+      modalFocusStack.push({ modal: modal, returnTarget: findReturnTarget(modal) });
+      setBackgroundScrollLocked(true);
+      // 開く関数がすでにモーダル内へフォーカスしていれば、それを尊重する
+      if (!modal.contains(document.activeElement)) {
+        focusModalInitial(modal);
+      }
+      return;
+    }
+
+    if (idx === -1) return;
+    // すぐに開き直したとき、前回のコピーの完了表示が残らないようにする
+    window.clearCopyFeedback();
+    const wasTop = idx === modalFocusStack.length - 1;
+    const entry = modalFocusStack.splice(idx, 1)[0];
+    if (modalFocusStack.length === 0) setBackgroundScrollLocked(false);
+
+    if (!wasTop) {
+      // 下にあったモーダルが先に閉じた場合、その中の要素へ戻ろうとしていた上のモーダルの戻り先を付け替える
+      modalFocusStack.forEach(function (other) {
+        if (other.returnTarget && modal.contains(other.returnTarget)) {
+          other.returnTarget = entry.returnTarget;
+        }
+      });
+      return;
+    }
+    if (o.skipFocusRestore) return;
+
+    const nextTop = getTopModal();
+    const target = entry.returnTarget;
+    const canReturn =
+      target &&
+      isElementShown(target) &&
+      (!nextTop || nextTop.contains(target));
+    if (canReturn && focusWithoutScroll(target)) return;
+    if (nextTop) {
+      focusModalInitial(nextTop);
+    } else if (modal.contains(document.activeElement)) {
+      // 戻り先が消えていたら、非表示のモーダルにフォーカスが残らないよう外す
+      document.activeElement.blur();
+    }
+  };
+
+  /**
+   * Tab / Shift+Tab を最前面のモーダル内で循環させる（keydown のキャプチャ段階で呼ぶ）
+   * 移動先の判定は html_js_lib_core の resolveModalTabTarget に任せる。
+   */
+  function handleModalTabKey(event) {
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const modal = findTopOpenModal();
+    if (!modal) return;
+    const tabbables = collectModalTabbables(modal);
+    const currentIndex = tabbables.indexOf(document.activeElement);
+    const decision = window.resolveModalTabTarget(
+      tabbables.length,
+      currentIndex,
+      event.shiftKey,
+    );
+    if (decision.action === "default") return;
+    event.preventDefault();
+    if (decision.action === "focus") {
+      focusWithoutScroll(tabbables[decision.index]);
+    } else {
+      focusModalContainer(modal);
+    }
+  }
+
+  /**
+   * MutationObserver の通知（マイクロタスク）より先に届いたイベントのために、積み重ねを実際の表示状態へ合わせる
+   * 開閉関数が `show` を付け外しした直後に同期的に focus() すると、通知の前に focusin が届くため。
+   * 閉じたモーダルはフォーカスを戻さずに外し（呼び出し側のフォーカスを優先）、
+   * フォーカス先を含む開いたモーダルが未登録なら登録する。
+   * @param {Element|null} focusTarget - focusin の対象（Tab キーからは null）
+   */
+  function reconcileModalStack(focusTarget) {
+    modalFocusStack
+      .filter(function (entry) {
+        return !entry.modal.classList.contains("show");
+      })
+      .forEach(function (entry) {
+        window.syncModalFocusTrap(entry.modal, { skipFocusRestore: true });
+      });
+    const owner =
+      focusTarget && typeof focusTarget.closest === "function"
+        ? focusTarget.closest(".modal.show")
+        : null;
+    if (owner) window.syncModalFocusTrap(owner);
+  }
+
+  /**
+   * モーダルのフォーカス閉じ込めを初期化する（DOMContentLoaded で 1 回呼ぶ）
+   * 各 `.modal` の class 変化を監視し、Tab のキー処理と、モーダル外へ出たフォーカスの引き戻しを登録する。
+   */
+  function initModalFocusTrap() {
+    const modals = document.querySelectorAll(".modal");
+    if (typeof MutationObserver === "function") {
+      const observer = new MutationObserver(function (records) {
+        records.forEach(function (record) {
+          window.syncModalFocusTrap(record.target);
+        });
+      });
+      modals.forEach(function (modal) {
+        observer.observe(modal, { attributes: true, attributeFilter: ["class"] });
+      });
+    }
+    // 起動時点ですでに開いているモーダルがあれば合わせる
+    modals.forEach(function (modal) {
+      window.syncModalFocusTrap(modal);
+    });
+
+    document.addEventListener("keydown", handleModalTabKey, true);
+
+    document.addEventListener(
+      "focusin",
+      function (event) {
+        const target = event.target;
+        reconcileModalStack(target);
+        // data-modal-focus-exempt はクリップボードコピー用の一時要素など、一瞬だけフォーカスする要素に付ける。
+        // 引き戻しの対象外にし、戻り先履歴にも残さない。
+        const isTempExempt =
+          target &&
+          typeof target.closest === "function" &&
+          !!target.closest("[data-modal-focus-exempt]");
+        if (isTempExempt) return;
+        const top = getTopModal();
+        // 右下の通知（トースト・進捗カードの中断ボタン）はモーダルより前面にあるので、操作を妨げない。
+        const isNotification =
+          target &&
+          typeof target.closest === "function" &&
+          !!target.closest(".floating-notifications");
+        if (top && target && !top.contains(target) && !isNotification) {
+          focusModalInitial(top);
+          return;
+        }
+        recentFocusHistory.unshift(target);
+        if (recentFocusHistory.length > 5) recentFocusHistory.length = 5;
+      },
+      true,
+    );
+  }
+
+  // DOM読み込み完了後に実行
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- サイドバートグル（モバイル用） ---
+    const menuToggle = document.getElementById("menuToggle");
+    const sidebar = document.getElementById("sidebar");
+    const sidebarOverlay = document.getElementById("sidebarOverlay");
+    const sidebarClose = document.getElementById("sidebarClose");
+
+    /** サイドバーを開く */
+    function openSidebar() {
+      if (sidebar) sidebar.classList.add("open");
+      if (sidebarOverlay) sidebarOverlay.classList.add("active");
+    }
+
+    /** サイドバーを閉じる */
+    function closeSidebar() {
+      closeAppSidebar();
+    }
+
+    /** サイドバー開閉をトグル */
+    function toggleSidebar() {
+      if (sidebar && sidebar.classList.contains("open")) {
+        closeSidebar();
+      } else {
+        openSidebar();
+      }
+    }
+
+    if (menuToggle) menuToggle.addEventListener("click", toggleSidebar);
+    if (sidebarClose) sidebarClose.addEventListener("click", closeSidebar);
+    if (sidebarOverlay) sidebarOverlay.addEventListener("click", closeSidebar);
+
+    // --- ページ切り替えナビゲーション（data-page を持つ項目だけを対象にする） ---
+    const navItems = document.querySelectorAll(".nav-item[data-page]");
+
+    if (navItems) {
+      navItems.forEach((item) => {
+        item.addEventListener("click", function (e) {
+          e.preventDefault();
+          const targetPage = this.getAttribute("data-page");
+          if (!targetPage) return;
+          window.navigateToPage(targetPage);
+        });
+      });
+    }
+
+    // --- タブ切り替え ---
+    const tabs = document.querySelectorAll(".tab");
+    const tabContents = document.querySelectorAll(".tab-content");
+    if (tabs && tabContents) {
+      tabs.forEach((tab) => {
+        tab.addEventListener("click", function () {
+          const targetTab = this.getAttribute("data-tab");
+          tabs.forEach((t) => t.classList.remove("active"));
+          this.classList.add("active");
+          tabContents.forEach((content) => {
+            content.id === targetTab
+              ? content.classList.add("active")
+              : content.classList.remove("active");
+          });
+        });
+      });
+    }
+
+    // --- モーダル共通（閉じる・キーボード操作） ---
+    initModalFocusTrap();
+    const paperModal = document.getElementById("paperModal");
+    const closeModal = document.getElementById("closeModal");
+    if (closeModal && paperModal) {
+      closeModal.addEventListener("click", function () {
+        paperModal.classList.remove("show");
+      });
+    }
+    // 入力欄の文字をドラッグで選び、背景の上で離したときも click は背景（.modal）に届くため、
+    // 押し始めも背景だったときだけ閉じる
+    let backdropPressTarget = null;
+    window.addEventListener("mousedown", function (event) {
+      backdropPressTarget = event.target;
+    });
+    window.addEventListener("click", function (event) {
+      if (
+        event.target &&
+        event.target === backdropPressTarget &&
+        event.target.classList &&
+        event.target.classList.contains("modal") &&
+        event.target.classList.contains("show") &&
+        event.target.getAttribute("data-no-backdrop-close") !== "true"
+      ) {
+        event.target.classList.remove("show");
+      }
+    });
+    document.addEventListener("keydown", function (event) {
+      if (event.key === "Escape") {
+        // 重ねたモーダルでは最前面の 1 つだけを閉じ、下のモーダルへフォーカスを戻す
+        const topModal = findTopOpenModal();
+        if (topModal) {
+          if (topModal.getAttribute("data-no-backdrop-close") !== "true") {
+            topModal.classList.remove("show");
+          }
+          return;
+        }
+        closeSidebar();
+        return;
+      }
+      // 論文詳細モーダルが最前面のときだけキーボード操作を受け付ける（入力欄や確認モーダル前面時は邪魔しない）
+      if (paperModal && findTopOpenModal() === paperModal) {
+        const activeEl = document.activeElement;
+        const tag =
+          activeEl && activeEl.tagName ? activeEl.tagName.toUpperCase() : "";
+        // 保存選択のチェックは文字を入力しないので、押した後も S や矢印キーを受け付ける
+        const isTextInput = tag === "INPUT" && activeEl.type !== "checkbox";
+        if (isTextInput || tag === "TEXTAREA" || tag === "SELECT") return;
+        if (
+          event.key === "ArrowLeft" &&
+          typeof window.showNeighborPaper === "function"
+        ) {
+          window.showNeighborPaper(-1);
+        } else if (
+          event.key === "ArrowRight" &&
+          typeof window.showNeighborPaper === "function"
+        ) {
+          window.showNeighborPaper(1);
+        } else if (
+          (event.key === "s" || event.key === "S") &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          appState.currentPaperSource === "search" &&
+          typeof window.toggleCurrentPaperSelection === "function"
+        ) {
+          event.preventDefault();
+          window.toggleCurrentPaperSelection();
+        } else if (
+          (event.key === "t" || event.key === "T") &&
+          !event.repeat &&
+          !event.ctrlKey &&
+          !event.metaKey &&
+          !event.altKey &&
+          typeof window.toggleCurrentPaperTranslation === "function"
+        ) {
+          event.preventDefault();
+          window.toggleCurrentPaperTranslation();
+        }
+      }
+    });
+
+    // --- マニュアルリンク処理 ---
+    const manualLink = document.getElementById("manualLink");
+    if (manualLink) {
+      manualLink.addEventListener("click", function (e) {
+        e.preventDefault();
+        if (window.innerWidth <= 768) {
+          closeSidebar();
+        }
+        window.callServer("showManualPage", undefined, {
+          operation: "マニュアル表示",
+          lockKey: "showManualPage",
+          raw: true, // showManualPage は URL を直接返す
+          onSuccess: function (url) {
+            const safe = window.safeUrl(url);
+            if (safe) window.open(safe, "_blank", "noopener,noreferrer");
+          },
+        });
+      });
+    }
+
+    // --- 共通関数ライブラリ（html_js_lib_*）の読み込み確認 ---
+    // lib が構文エラー等で実行されないと、件数確認や検索結果の反映で初めて
+    // 「window.xxx is not a function」になり原因が分かりにくいため、起動時に明示する。
+    // pubmeetLibLoaded は全 lib ファイルが末尾まで実行されたときだけ true になる（html_js_lib_export の番兵）。
+    if (window.pubmeetLibLoaded !== true) {
+      const loadErrors = Array.isArray(window.scriptLoadErrors)
+        ? window.scriptLoadErrors
+        : [];
+      const firstError = loadErrors[0];
+      const errorText = firstError
+        ? `${firstError.message}（${firstError.line}行 ${firstError.column}列）`
+        : "エラー内容を取得できませんでした";
+
+      // 末尾まで実行されなかった最初の lib ファイルを探す。各 lib ファイルは末尾の番兵に
+      // 自分のファイル名を文字列で持つ（GAS がコメントを除去しても残る）。
+      const loadedParts = Array.isArray(window.pubmeetLibLoadedParts)
+        ? window.pubmeetLibLoadedParts
+        : [];
+      let failedPart = "";
+      // 配信された lib 本文に HTML 由来の書き換え（実体参照化・閉じタグ挿入など）が無いかを調べる
+      const libScript = Array.from(document.scripts).find(function (s) {
+        if (s.src) return false;
+        const m = s.textContent.match(/\.concat\("(html_js_lib_[A-Za-z0-9_]+)"\)/);
+        if (!m || loadedParts.indexOf(m[1]) !== -1) return false;
+        failedPart = m[1];
+        return true;
+      });
+      const libText = libScript ? libScript.textContent : "";
+      const suspicious = {};
+      ["&amp;", "&lt;", "&gt;", "</"].forEach(function (token) {
+        const pos = libText.indexOf(token);
+        if (pos !== -1) {
+          suspicious[token] = libText.slice(Math.max(0, pos - 80), pos + 80);
+        }
+      });
+      console.error("html_js_lib の読み込みに失敗しました", {
+        errors: loadErrors,
+        loadedParts: loadedParts.slice(),
+        failedPart: failedPart,
+        libScriptFound: Boolean(libScript),
+        libTextLength: libText.length,
+        libTextTail: libText.slice(-160),
+        suspicious: suspicious,
+      });
+      window.showToast(
+        "error",
+        "画面スクリプトの読み込みエラー",
+        `共通関数（html_js_lib）が読み込まれていません。検索・件数確認・保存が正しく動作しません。原因: ${errorText}`,
+      );
+    }
+
+    // --- 初期化処理 ---
+    // doGet がテンプレートに埋め込んだ初期データがあれば、サーバーへ往復せずに反映する。
+    // 無い（生成失敗など）ときは、従来どおり個別にサーバーから取得する。
+    const initialState = readInitialState();
+    if (initialState) {
+      if (typeof window.applyPlaceholderConfig === "function") {
+        window.applyPlaceholderConfig(initialState.placeholders);
+      }
+      if (typeof window.applyAppLimits === "function") {
+        window.applyAppLimits(initialState.limits);
+      }
+      if (typeof window.applyExternalFormulaConfig === "function") {
+        window.applyExternalFormulaConfig(initialState.externalFormula);
+      }
+      window.applyModelCatalog(initialState.models);
+      window.applySettings(initialState.settings);
+      const sheetRes = initialState.sheetNames;
+      if (sheetRes && sheetRes.success && sheetRes.data) {
+        window.populateSheetSelects(sheetRes.data.sheetNames);
+      } else {
+        window.handleSheetListUnavailable();
+      }
+      window.applySystemStatus(initialState.status);
+      if (
+        initialState.apiKeyStatus &&
+        typeof window.applyApiKeyStatus === "function"
+      ) {
+        window.applyApiKeyStatus(initialState.apiKeyStatus);
+      }
+      if (typeof window.updateCachedResultsBadge === "function") {
+        window.updateCachedResultsBadge(initialState.cachedOutputCount);
+      }
+      if (
+        initialState.appVersion &&
+        typeof window.applyAppVersion === "function"
+      ) {
+        window.applyAppVersion(initialState.appVersion);
+      }
+    } else {
+      window.refreshSystemStatus();
+      window.refreshModelCatalog(function () {
+        if (typeof window.syncModelCatalogInBackground === "function") {
+          window.syncModelCatalogInBackground();
+        }
+      });
+      window.refreshDatabaseSheets();
+    }
+    // 公開バージョン情報の確認（新しいバージョンがあればサイドメニューのバッジとバージョン情報ページで案内。ページ表示はブロックしない）
+    if (typeof window.syncAppVersionInBackground === "function") {
+      window.syncAppVersionInBackground();
+    }
+    window.resetSearchUI();
+
+    if (typeof window.renderEmptyDatabasePapers === "function") {
+      window.renderEmptyDatabasePapers();
+    }
+    if (typeof window.updateDatabaseActionState === "function") {
+      window.updateDatabaseActionState();
+    }
+    if (
+      initialState &&
+      typeof window.syncModelCatalogInBackground === "function"
+    ) {
+      window.syncModelCatalogInBackground();
+    }
+
+    // --- セクションのスクロールフェードアップアニメーション ---
+    // 大量データを含む縦長セクションでも必ず発火するよう threshold: 0 とする
+    const animatedSections = document.querySelectorAll(".section");
+    if (animatedSections.length > 0 && "IntersectionObserver" in window) {
+      const sectionFadeObserver = new IntersectionObserver(
+        function (entries) {
+          entries.forEach(function (entry) {
+            if (entry.isIntersecting) {
+              entry.target.classList.add("is-visible");
+              sectionFadeObserver.unobserve(entry.target);
+            }
+          });
+        },
+        { threshold: 0, rootMargin: "0px" },
+      );
+      animatedSections.forEach(function (section) {
+        sectionFadeObserver.observe(section);
+      });
+    } else {
+      animatedSections.forEach(function (section) {
+        section.classList.add("is-visible");
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

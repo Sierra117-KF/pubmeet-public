@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "latestVersion": "1.0.0",
-  "releasedAt": "2026-12-17",
+  "releasedAt": "2026-12-30",
   "notes": [
     "PubMeetがリリースされました。バージョンアップの際にはここでお知らせします。"
   ],
-  "distributionUrl": ""
+  "distributionUrl": "https://docs.google.com/spreadsheets/d/17enrqYOMMxVw2O5JifEJ6_AHc5wdDKt2FN6DmtRkR34/copy"
 }

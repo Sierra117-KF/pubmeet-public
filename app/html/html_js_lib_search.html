@@ -1,0 +1,1416 @@
+<script>
+  // ============================================================
+  // html_js_lib_search.html
+  // 責務: 検索ページ固有の純粋ロジック（段階実行の工程表示・確定工程へ送る論文の軽量化、
+  //       手動チェック選択・誤保存防止ガード・新着差分、eLink、検索式の自動修正、
+  //       チャット AI の回答・自作の検索式の取り込み）
+  //
+  // - html_js_lib_* は DOM に一切依存しない純粋関数群。html_index.html で html_js_state・html_js_main より前に
+  //   core → papers → search → export の順に include する（読み込み時に他ファイルの関数は呼ばない）
+  // - tools/tests/harness.mjs の loadFrontendLib() が html_index.html の include 順で
+  //   軽量なモック window 上の vm に読み込み、単体テストする（DOM API を参照しないこと）
+  // - ファイル全体を IIFE で包み、非公開の定数・関数はファイル内に閉じる。
+  //   他ファイルから使うものだけを window.xxx に置く（字下げはファイル全体の IIFE の分は増やさない）
+  // ============================================================
+  (function () {
+
+  // ============================================================
+  // 検索〜論文取得の段階実行（工程表示・確定工程へ送る論文の軽量化。DOM 非依存）
+  // ============================================================
+
+  /**
+   * finalizePubMedOutputFlow へ送る論文のキー（シート出力・保存済み照合に必要なものだけ）。
+   * 引用整形用の StructuredAuthors などはシートに保存しないため送らない（画面側の論文配列には残す）
+   */
+  const SHEET_FINALIZE_PAPER_KEYS = [
+    "Title",
+    "Abstract",
+    "Publication Year",
+    "Journal",
+    "Authors",
+    "PubMed URL",
+    "PMC URL",
+    "DOI URL",
+    "PMID",
+    "PMCID",
+    "DOI",
+    "PM_PubTypes",
+    "PM_RetractionStatus",
+    "PM_RetractionCheckedAt",
+  ];
+
+  /**
+   * 論文オブジェクトから finalizePubMedOutputFlow へ送る 14 キーだけを取り出す（送信サイズの圧縮）
+   * 文字列・数値以外の値と欠けているキーは "" にする
+   * @param {object} paper
+   * @returns {object}
+   */
+  window.stripPaperForSheetFinalize = function (paper) {
+    const src = paper && typeof paper === "object" ? paper : {};
+    const out = {};
+    SHEET_FINALIZE_PAPER_KEYS.forEach(function (key) {
+      const v = src[key];
+      out[key] = typeof v === "string" || typeof v === "number" ? v : "";
+    });
+    return out;
+  };
+
+  /** 検索〜論文取得の段階実行の工程定義（経路ごと） */
+  const SEARCH_PIPELINE_STEP_DEFS = {
+    formula: [
+      { id: "search", label: "PubMed でヒット論文を検索中..." },
+      { id: "fetch", label: "論文情報を取得中..." },
+      { id: "finalize", label: "検索結果をシートへ保存中..." },
+    ],
+    elink: [
+      { id: "search", label: "PubMed eLink で関連論文を探索中..." },
+      { id: "fetch", label: "論文情報を取得中..." },
+      { id: "finalize", label: "探索結果をシートへ保存中..." },
+    ],
+  };
+
+  /**
+   * 段階実行の経路（"formula" | "elink"）から工程の並びを返す
+   * @param {string} kind
+   * @returns {{ kind: string, totalSteps: number, steps: Array<{id: string, label: string}> }}
+   */
+  window.buildSearchPipelinePlan = function (kind) {
+    const key = Object.prototype.hasOwnProperty.call(SEARCH_PIPELINE_STEP_DEFS, kind)
+      ? kind
+      : "formula";
+    const steps = SEARCH_PIPELINE_STEP_DEFS[key].map(function (s) {
+      return { id: s.id, label: s.label };
+    });
+    return { kind: key, totalSteps: steps.length, steps: steps };
+  };
+
+  /**
+   * 工程の進捗文言を「Step 2/4: 〇〇」の形にする
+   * @param {object} plan - buildSearchPipelinePlan の戻り値
+   * @param {string} stepId - "generate" | "search" | "fetch" | "finalize"
+   * @param {string} [detail] - 工程の既定文言の代わりに出す文言
+   * @returns {string} 計画に無い工程なら detail（または空文字）をそのまま返す
+   */
+  window.formatPipelineStepStatus = function (plan, stepId, detail) {
+    const steps = plan && Array.isArray(plan.steps) ? plan.steps : [];
+    let idx = -1;
+    for (let i = 0; i < steps.length; i++) {
+      if (steps[i].id === stepId) {
+        idx = i;
+        break;
+      }
+    }
+    const text = detail ? String(detail) : idx >= 0 ? steps[idx].label : "";
+    if (idx < 0) return text;
+    return "Step " + (idx + 1) + "/" + steps.length + ": " + text;
+  };
+
+  /**
+   * 段階実行がサーバー呼び出しのエラーで止まったとき、一時保管シートと検索履歴がどうなったかを応答から判定する
+   * シートを書き換えうる工程（確定、0 件をその場で確定する PMID 探索）で使う。
+   * @param {string} stepId - 止まった工程（"search" | "finalize"）
+   * @param {object} [response] - callServer の onError の第 2 引数。通信失敗では渡されない。
+   *   サーバーが成功を返した後に画面の反映で失敗したときは、成功の応答が入っている
+   * @returns {"unchanged"|"changed"|"committed"|"unknown"}
+   *   unchanged = 変更なし / changed = 前回の結果に手を付けた後で失敗 / committed = 保存済み（画面の反映だけ失敗）/
+   *   unknown = 応答が無く分からない
+   */
+  window.resolvePipelineStopOutcome = function (stepId, response) {
+    if (!response || typeof response !== "object") return "unknown";
+    const data = response.data || {};
+    if (response.success) {
+      return stepId === "finalize" || data.finalizedEmpty ? "committed" : "unchanged";
+    }
+    return data.outputChanged ? "changed" : "unchanged";
+  };
+
+  /**
+   * 段階実行がエラーで止まったときの案内文
+   * @param {string} label - 処理名（例: "論文取得"）
+   * @param {string} [outcome="unchanged"] - resolvePipelineStopOutcome の戻り値
+   * @returns {string}
+   */
+  window.formatPipelineErrorText = function (label, outcome) {
+    if (outcome === "changed") {
+      return `${label}の結果を保存する途中で失敗しました。一時保管シート（PubMed_Output）の前回の結果は消えている可能性があります。もう一度実行してください。`;
+    }
+    if (outcome === "committed") {
+      return `${label}の結果は一時保管シート（PubMed_Output）に保存しましたが、画面に表示できませんでした。「一時保管を読み込む」で確認してください。`;
+    }
+    if (outcome === "unknown") {
+      return `${label}を中止しました。サーバーの応答が無いため、一時保管シート（PubMed_Output）と検索履歴が更新されたかどうかは分かりません。「一時保管を読み込む」で確認するか、もう一度実行してください。`;
+    }
+    return `${label}を中止しました。一時保管シート（PubMed_Output）と検索履歴は変更していません。`;
+  };
+
+  /**
+   * 件数と割合の進捗文言（例: "150 / 300 件 (50%)"）
+   * @param {number} processedCount
+   * @param {number} totalCount
+   * @returns {string}
+   */
+  window.formatCountProgressText = function (processedCount, totalCount) {
+    const done = Math.max(0, Math.floor(Number(processedCount) || 0));
+    const total = Math.max(0, Math.floor(Number(totalCount) || 0));
+    const percent = total > 0 ? Math.round((Math.min(done, total) / total) * 100) : 100;
+    return done + " / " + total + " 件 (" + percent + "%)";
+  };
+
+  // ============================================================
+  // 手動チェック選択・誤保存防止ガード・上限超過警告
+  // ============================================================
+
+  /**
+   * 「一致全件を選択」で選ぶ論文番号（1 始まり）を、表示中の添字から求める
+   * 誤保存防止ガード 1: 取得直後は 1 件も選択せず、まとめて選ぶときも撤回済み論文
+   * （PM_RetractionStatus === "retracted"）は選ばない（保存したいときは 1 件ずつチェックする）。
+   *
+   * @param {Array<object>} papers - 現在の検索結果全件
+   * @param {Array<number>} visibleIndices - 絞り込みに一致する 0 始まり添字配列
+   * @returns {{ nos: number[], retractedNos: number[] }} nos = 選ぶ番号 / retractedNos = 撤回済みのため選ばない番号
+   */
+  window.resolveBulkSelection = function (papers, visibleIndices) {
+    const list = Array.isArray(papers) ? papers : [];
+    const nos = [];
+    const retractedNos = [];
+    (Array.isArray(visibleIndices) ? visibleIndices : []).forEach(function (idx) {
+      const paper = list[idx];
+      if (!paper) return;
+      const status = String(paper.PM_RetractionStatus || "")
+        .trim()
+        .toLowerCase();
+      (status === "retracted" ? retractedNos : nos).push(idx + 1);
+    });
+    return { nos: nos, retractedNos: retractedNos };
+  };
+
+  /**
+   * 検索結果の手動選択状態と現在の表示添字から、保存ボタン表示・非表示選択内訳・撤回含有数を算出する
+   * - 誤保存防止ガード 2: 絞り込みで隠れている選択論文があれば「(N件 / うち非表示 M件)」と明示
+   * - 誤保存防止ガード 3: 選択中に撤回済み論文が含まれていれば件数 K と番号を返し、確認ダイアログ判定に使う
+   * - 0 件選択時は canSave: false とし、旧「空なら全件保存」を完全廃止する
+   *
+   * @param {Array<object>} papers - 現在の検索結果全件
+   * @param {Set<number|string>|Array<number|string>} selectedPaperNos - 選択済み論文番号（1 始まり）
+   * @param {Array<number>} visibleIndices - 現在表示中の 0 始まり添字配列
+   * @returns {{
+   *   selectedNos: number[],
+   *   totalSelected: number,
+   *   visibleSelected: number,
+   *   hiddenSelected: number,
+   *   retractedSelectedNos: number[],
+   *   retractedSelectedCount: number,
+   *   canSave: boolean,
+   *   buttonLabel: string
+   * }}
+   */
+  window.computeSaveSelectionSummary = function (
+    papers,
+    selectedPaperNos,
+    visibleIndices,
+  ) {
+    const list = Array.isArray(papers) ? papers : [];
+    const maxNo = list.length;
+    const validSet = new Set();
+    if (selectedPaperNos && typeof selectedPaperNos.forEach === "function") {
+      selectedPaperNos.forEach(function (val) {
+        const n = parseInt(val, 10);
+        if (!isNaN(n) && n >= 1 && n <= maxNo) {
+          validSet.add(n);
+        }
+      });
+    }
+    const selectedNos = Array.from(validSet).sort(function (a, b) {
+      return a - b;
+    });
+
+    const visibleNoSet = new Set(
+      (Array.isArray(visibleIndices) ? visibleIndices : []).map(function (idx) {
+        return idx + 1;
+      }),
+    );
+
+    let visibleSelected = 0;
+    const retractedSelectedNos = [];
+    selectedNos.forEach(function (no) {
+      if (visibleNoSet.has(no)) visibleSelected++;
+      const paper = list[no - 1];
+      const status = String((paper && paper.PM_RetractionStatus) || "")
+        .trim()
+        .toLowerCase();
+      if (status === "retracted") {
+        retractedSelectedNos.push(no);
+      }
+    });
+
+    const totalSelected = selectedNos.length;
+    const hiddenSelected = Math.max(0, totalSelected - visibleSelected);
+    let buttonLabel = `データベースに保存 (${totalSelected}件)`;
+    if (totalSelected > 0 && hiddenSelected > 0) {
+      buttonLabel = `データベースに保存 (${totalSelected}件 / うち非表示 ${hiddenSelected}件)`;
+    }
+
+    return {
+      selectedNos: selectedNos,
+      totalSelected: totalSelected,
+      visibleSelected: visibleSelected,
+      hiddenSelected: hiddenSelected,
+      retractedSelectedNos: retractedSelectedNos,
+      retractedSelectedCount: retractedSelectedNos.length,
+      canSave: totalSelected > 0,
+      buttonLabel: buttonLabel,
+    };
+  };
+
+  /**
+   * 新着差分検索で、履歴の実行日から何日さかのぼった日を [edat] の下限にするか
+   * PubMed の登録日（[edat]）は米国東部時間で付く。Search_History の実行日時はスプレッドシートのタイムゾーン
+   * （日本時間が多い）なので、実行日の当日を下限にすると、日本時間の朝に検索した場合に
+   * 「米国時間でその前日の夜」に登録された論文を前回・今回のどちらの検索でも取りこぼす。
+   * 1 日さかのぼって重なりを持たせ、重複分は保存済みバッジと保存時の重複スキップで除く。
+   * @type {number}
+   */
+  window.DELTA_BASE_MARGIN_DAYS = 1;
+
+  /**
+   * 検索履歴の実行日時（例: "2026-11-01 09:30:00"）から新着差分検索用の基準日（"YYYY/MM/DD"）を求める
+   * marginDays を指定すると、実行日からその日数だけさかのぼった日を返す（月・年またぎ、うるう年も正しく扱う）。
+   * 不正な文字列や存在しない日付の場合は null を返す。
+   * @param {any} executedAt - Search_History の実行日時文字列
+   * @param {number} [marginDays=0] - さかのぼる日数（0 以上の整数。画面からは DELTA_BASE_MARGIN_DAYS を渡す）
+   * @returns {string|null} "YYYY/MM/DD" または null
+   */
+  window.resolveDeltaBaseDate = function (executedAt, marginDays) {
+    if (executedAt === null || executedAt === undefined) return null;
+    const trimmed = String(executedAt).trim();
+    if (!trimmed) return null;
+    const m = trimmed.match(
+      /^(\d{4})[-/](\d{2})[-/](\d{2})(?:$|\s+\d{2}:\d{2}(?::\d{2})?$)/,
+    );
+    if (!m) return null;
+    const y = parseInt(m[1], 10);
+    const mo = parseInt(m[2], 10);
+    const d = parseInt(m[3], 10);
+    if (y < 1800 || y > 2999 || mo < 1 || mo > 12 || d < 1 || d > 31) {
+      return null;
+    }
+    const dt = new Date(Date.UTC(y, mo - 1, d));
+    if (
+      dt.getUTCFullYear() !== y ||
+      dt.getUTCMonth() !== mo - 1 ||
+      dt.getUTCDate() !== d
+    ) {
+      return null;
+    }
+    const margin = Math.max(0, parseInt(marginDays, 10) || 0);
+    if (margin === 0) return m[1] + "/" + m[2] + "/" + m[3];
+    const shifted = new Date(dt.getTime() - margin * 86400000);
+    const pad2 = function (n) {
+      return n < 10 ? "0" + n : String(n);
+    };
+    return (
+      shifted.getUTCFullYear() +
+      "/" +
+      pad2(shifted.getUTCMonth() + 1) +
+      "/" +
+      pad2(shifted.getUTCDate())
+    );
+  };
+
+  /**
+   * 新着差分検索で使う年範囲を、履歴に記録された発行年範囲から求める
+   * 範囲の終わりが検索を実行した年なら「今まで」の意味とみなして上限を外す（"2017-2026" → "2017-"）。
+   * 以前の「過去10年」「過去5年」は当年までの範囲で履歴に残っており、そのまま使うと年が明けた後の新着が
+   * 対象から外れるため。終わりが実行した年より前の範囲（例: "2015-2020"）は、利用者の指定なので変えない。
+   * @param {any} yearRange - Search_History の発行年範囲
+   * @param {any} executedAt - Search_History の実行日時文字列
+   * @returns {string}
+   */
+  window.resolveDeltaYearRange = function (yearRange, executedAt) {
+    const range = String(yearRange || "").trim();
+    const m = range.match(/^(\d{4})-(\d{4})$/);
+    const executedDate = window.resolveDeltaBaseDate(executedAt);
+    return m && executedDate && m[2] === executedDate.slice(0, 4)
+      ? m[1] + "-"
+      : range;
+  };
+
+  /**
+   * 検索式プレビュー・件数確認時点の「中核検索式＋機械フィルタ＋並び順（＋新着差分基準日）」から比較用シグネチャを生成する
+   * 件数確認のあとにユーザーが式や条件を変更した（表示中の件数が古くなった）ことを検知するために使う。
+   * 取得上限は固定（getAppLimits().maxSearchResults）なので比較の条件に含めない。
+   *
+   * @param {string} coreFormula - 中核検索式
+   * @param {object} [params] - フォームの検索条件（yearPreset, yearRange, paperType, fullTextFree, sort, entrezDateFrom）
+   * @returns {string}
+   */
+  window.buildFormulaConditionSignature = function (coreFormula, params) {
+    const p = params || {};
+    const normFormula = String(coreFormula || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    const yearPreset = String(p.yearPreset || "last_10").trim().toLowerCase();
+    const yearRange =
+      yearPreset === "custom" ? String(p.yearRange || "").trim() : "";
+    const paperType = String(p.paperType || "").trim();
+    const fullTextFree = String(p.fullTextFree || "").trim().toLowerCase();
+    const sort = String(p.sort || "relevance").trim().toLowerCase();
+    const entrezDateFrom = String(p.entrezDateFrom || "").trim();
+    const parts = [
+      normFormula,
+      yearPreset,
+      yearRange,
+      paperType,
+      fullTextFree,
+      sort,
+    ];
+    if (entrezDateFrom) {
+      parts.push(entrezDateFrom);
+    }
+    return JSON.stringify(parts);
+  };
+
+  /** 実行ボタンの汎用ラベル（件数が無い・古い・確認中のとき） */
+  const EXECUTE_FORMULA_BUTTON_DEFAULT_LABEL = "この検索式で論文を取得";
+
+  /**
+   * 検索式ワークベンチの実行ボタン（#executeFormulaButtonLabel）に出すラベルを作る
+   * 件数確認済みで式・条件が変わっていないときだけ、取得される件数をラベルに出す。
+   * 上限は DOM や起動時データに頼らずテストできるよう引数で受ける（呼び出し側は
+   * window.getAppLimits().maxSearchResults を渡す）。
+   *
+   * @param {number} totalCount - 件数確認で得た総ヒット数
+   * @param {number} limit - 取得上限（getAppLimits().maxSearchResults）
+   * @param {{ isHistorical?: boolean, isModified?: boolean, countFailed?: boolean, isLoading?: boolean }} [opts]
+   * @returns {string}
+   */
+  window.formatExecuteFormulaButtonLabel = function (totalCount, limit, opts) {
+    const o = opts || {};
+    if (o.isHistorical || o.isModified || o.countFailed || o.isLoading) {
+      return EXECUTE_FORMULA_BUTTON_DEFAULT_LABEL;
+    }
+    if (
+      typeof totalCount !== "number" ||
+      !isFinite(totalCount) ||
+      typeof limit !== "number" ||
+      !isFinite(limit)
+    ) {
+      return EXECUTE_FORMULA_BUTTON_DEFAULT_LABEL;
+    }
+    const total = Math.floor(totalCount);
+    const max = Math.floor(limit);
+    if (total <= 0 || max <= 0) {
+      return EXECUTE_FORMULA_BUTTON_DEFAULT_LABEL;
+    }
+    if (total <= max) {
+      return EXECUTE_FORMULA_BUTTON_DEFAULT_LABEL + "（" + total.toLocaleString() + "件）";
+    }
+    return "上位" + max.toLocaleString() + "件を取得";
+  };
+
+  /**
+   * 取得上限超過時の常時警告バナー用メッセージを生成する（超過していなければ ""）
+   * サーバーが計算した explicitOmittedCount（総ヒット数 - 取得済み未除外件数）が渡された場合は
+   * それを正として判定し、PMC 二重チェック除外等で手元件数が減っただけのケースを上限超過と誤表示しない。
+   *
+   * @param {number} totalCount - PubMed 総ヒット数（または入力/eLink総件数）
+   * @param {number} limit - 取得上限（getAppLimits().maxSearchResults）
+   * @param {string} [sortLabel="関連度順（Best Match）"] - 並び順表示名
+   * @param {boolean} [isPreview=true] - プレビュー段階か取得済み段階か
+   * @param {number} [explicitOmittedCount] - サーバー計算済みの未取得件数（省略時は totalCount - limit）
+   * @param {string} [origin="search"] - 由来種別（"search" | "elink_similar" | "elink_citedin" | "elink_refs"）
+   * @returns {string}
+   */
+  window.formatOmittedWarningText = function (
+    totalCount,
+    limit,
+    sortLabel,
+    isPreview,
+    explicitOmittedCount,
+    origin,
+  ) {
+    const total = Number(totalCount) || 0;
+    const max = Number(limit) || 0;
+    const hasExplicit =
+      typeof explicitOmittedCount === "number" && !isNaN(explicitOmittedCount);
+    const omitted = hasExplicit
+      ? Math.max(0, Math.floor(explicitOmittedCount))
+      : Math.max(0, total - max);
+    if (total <= 0 || max <= 0 || omitted <= 0) return "";
+    const fetchedLimit = hasExplicit ? Math.max(0, total - omitted) : max;
+    const normOrigin = String(origin || "search").trim().toLowerCase();
+    if (normOrigin === "elink_similar") {
+      const originMeta = window.getSearchOriginMeta(normOrigin);
+      return `${originMeta.label}は全 ${total.toLocaleString()} 件見つかりましたが、上限により関連度順の上位 ${fetchedLimit} 件のみ取得しました（残り ${omitted.toLocaleString()} 件は未取得）。`;
+    }
+    if (normOrigin.indexOf("elink_") === 0) {
+      const originMeta = window.getSearchOriginMeta(normOrigin);
+      return `${originMeta.label}は全 ${total.toLocaleString()} 件見つかりましたが、上限により ${fetchedLimit} 件のみ取得しました（残り ${omitted.toLocaleString()} 件は未取得）。`;
+    }
+    const order = sortLabel || "関連度順（Best Match）";
+    // 検索式を絞ると関連する論文も外れ得るので、「取りこぼしを防ぐために絞る」とは案内しない。
+    // 出版日順の上位は新しいだけで関連が強いとは限らないので、上位から読む案内は関連度順だけに出す
+    const guide = order.indexOf("出版日") === 0
+      ? "新しい順なので、関連の強い論文が上位にあるとは限りません。関連の強い論文から読みたいときは、並び順を関連度順に変えてください。"
+      : "関連度の高い順に並ぶので、概要をつかむなら上位から読み始められます。網羅的に集めたいときは、テーマや発行年を分けて検索してください。";
+    if (isPreview) {
+      return `全 ${total.toLocaleString()} 件中、${order}の上位 ${fetchedLimit} 件のみ取得されます（残り ${omitted.toLocaleString()} 件は未取得）。${guide}`;
+    }
+    // 書誌の欠落や PMC の除外で手元の件数が減る（0 件のこともある）ので、「対象に」と書く
+    return `全 ${total.toLocaleString()} 件中、${order}の上位 ${fetchedLimit} 件のみを対象に取得しました（残り ${omitted.toLocaleString()} 件は未取得）。${guide}`;
+  };
+
+  // ============================================================
+  // eLink 芋づる式探索
+  // ============================================================
+
+  /**
+   * 検索結果の由来種別（origin）の表示メタ定義（クライアント正本）
+   * eLink の mode 名（similar / citedin / refs）からの参照もこのマップに集約し重複定義を排する。
+   */
+  const SEARCH_ORIGIN_META_MAP = {
+    search: {
+      origin: "search",
+      elinkMode: "",
+      label: "PubMed 検索",
+      badgeLabel: "通常検索",
+      isElink: false,
+      isFormulaSearch: true,
+      iconClass: "fas fa-search",
+    },
+    elink_similar: {
+      origin: "elink_similar",
+      elinkMode: "similar",
+      label: "類似論文（Similar articles）",
+      badgeLabel: "類似論文",
+      isElink: true,
+      isFormulaSearch: false,
+      iconClass: "fas fa-diagram-project",
+    },
+    elink_citedin: {
+      origin: "elink_citedin",
+      elinkMode: "citedin",
+      label: "被引用論文（Cited by）",
+      badgeLabel: "被引用",
+      isElink: true,
+      isFormulaSearch: false,
+      iconClass: "fas fa-quote-left",
+    },
+    elink_refs: {
+      origin: "elink_refs",
+      elinkMode: "refs",
+      label: "参考文献（References）",
+      badgeLabel: "参考文献",
+      isElink: true,
+      isFormulaSearch: false,
+      iconClass: "fas fa-book-bookmark",
+    },
+  };
+
+  /**
+   * 検索結果の由来種別（origin）から UI 表示用メタ情報を返す
+   * 過去シートに残った未知の非 "search" 由来は通常検索と誤認せず「その他」として返す。
+   * @param {string} origin
+   * @returns {{
+   *   origin: string,
+   *   elinkMode: string,
+   *   label: string,
+   *   badgeLabel: string,
+   *   isElink: boolean,
+   *   isFormulaSearch: boolean,
+   *   iconClass: string
+   * }}
+   */
+  window.getSearchOriginMeta = function (origin) {
+    const key = String(origin || "search").trim().toLowerCase() || "search";
+    const def = SEARCH_ORIGIN_META_MAP[key];
+    if (def) return Object.assign({}, def);
+    return {
+      origin: key,
+      elinkMode: "",
+      label: "その他の取得",
+      badgeLabel: "その他",
+      isElink: false,
+      isFormulaSearch: false,
+      iconClass: "fas fa-list",
+    };
+  };
+
+  /**
+   * eLink 探索モード名（"similar" | "citedin" | "refs"）から表示メタ情報を返す
+   * @param {string} mode
+   * @returns {object|null}
+   */
+  window.getElinkModeMeta = function (mode) {
+    const key = String(mode || "").trim().toLowerCase();
+    if (!key) return null;
+    const originKey = key.indexOf("elink_") === 0 ? key : "elink_" + key;
+    const def = SEARCH_ORIGIN_META_MAP[originKey];
+    return def && def.isElink ? Object.assign({}, def) : null;
+  };
+
+  /**
+   * 検索履歴の 1 件から、同じ eLink 探索（類似・被引用・参考文献）をやり直すための条件を読み戻す
+   * 履歴に起点 PMID の列は無いので、由来詳細（originLabel。例: "Cited by PMID:12345678"）の末尾から取り出す。
+   * @param {object} entry - getSearchHistory の entries の 1 件
+   * @returns {{pmid: string, mode: string}|null} eLink 探索の履歴でないか、PMID を読み取れなければ null
+   */
+  window.parseElinkHistoryEntry = function (entry) {
+    const e = entry || {};
+    const originMeta = window.getSearchOriginMeta(e.origin);
+    if (!originMeta.isElink) return null;
+    const match = String(e.originLabel || "").match(/PMID:\s*(\d+)\s*$/);
+    return match ? { pmid: match[1], mode: originMeta.elinkMode } : null;
+  };
+
+  /**
+   * DB 保存時の Search Word 列へ書き込む値を決定する
+   * - keyword が空のときだけ originLabel を記録する（設計原則）
+   * - 非検索式由来（elink_* 等）のときは、フォームに残っている別検索のキーワードを拾わず originLabel を使う
+   *
+   * @param {object} opts
+   * @param {string} [opts.origin="search"] - 現在の結果の由来種別
+   * @param {string} [opts.originLabel=""] - 由来詳細ラベル（例: "Cited by PMID:12345678"）
+   * @param {string} [opts.formattedLastQuery=""] - lastSearchParams を整形した検索ワード
+   * @param {string} [opts.formattedFormQuery=""] - 現在のフォーム入力を整形した検索ワード（検索時の条件が不明なときだけ渡す）
+   * @returns {string}
+   */
+  window.resolveSaveSearchWord = function (opts) {
+    const o = opts || {};
+    const origin = String(o.origin || "search").trim().toLowerCase();
+    const originLabel = String(o.originLabel || "").trim();
+    const lastQuery = String(o.formattedLastQuery || "").trim();
+    const formQuery = String(o.formattedFormQuery || "").trim();
+
+    if (origin !== "search") {
+      return lastQuery || originLabel;
+    }
+    return lastQuery || formQuery || originLabel;
+  };
+
+  // ============================================================
+  // 検索式の自動修正（問題警告の判定・バナーと不採用時の文言）
+  // ============================================================
+
+  /**
+   * PubMed プレビュー応答から問題警告の合計件数を数える
+   * （OutputMessage の "No items found." 等は含めない）
+   * @param {object} data
+   * @returns {number}
+   */
+  window.countPubMedProblemWarningsClient = function (data) {
+    const d = data || {};
+    const countList = function (arr) {
+      if (!Array.isArray(arr)) return 0;
+      return arr.filter(function (v) {
+        return String(v || "").trim() !== "";
+      }).length;
+    };
+    return (
+      countList(d.phrasesNotFound) +
+      countList(d.fieldsNotFound) +
+      countList(d.quotedPhrasesNotFound) +
+      countList(d.phrasesIgnored)
+    );
+  };
+
+  /**
+   * Step 2 の件数・警告確認結果に対し、条件付き Step 3（自動修正）を発火すべきか判定する
+   * @param {object} data
+   * @returns {boolean}
+   */
+  window.shouldTriggerFormulaAutoFix = function (data) {
+    if (!data || typeof data !== "object") return false;
+    if (window.countPubMedProblemWarningsClient(data) > 0) return true;
+    return typeof data.totalCount === "number" && data.totalCount === 0;
+  };
+
+  /**
+   * 自動修正バナーに表示する説明文を組み立てる
+   * @param {object} autoFixed - サーバー応答の data.autoFixed
+   * @returns {string}
+   */
+  window.formatAutoFixBannerText = function (autoFixed) {
+    const af = autoFixed || {};
+    const beforeCount =
+      typeof af.beforeTotalCount === "number" ? af.beforeTotalCount : null;
+    const afterCount =
+      typeof af.afterTotalCount === "number" ? af.afterTotalCount : null;
+    const beforeWarn =
+      typeof af.beforeWarningCount === "number" ? af.beforeWarningCount : null;
+    const afterWarn =
+      typeof af.afterWarningCount === "number" ? af.afterWarningCount : null;
+
+    if (af.trigger === "warnings" || af.reason === "warnings_reduced") {
+      const warnDetail =
+        beforeWarn !== null && afterWarn !== null
+          ? "（警告 " + beforeWarn + " 件 → " + afterWarn + " 件）"
+          : "";
+      return (
+        "PubMed の警告をもとに検索式を自動修正しました" +
+        warnDetail +
+        "。元の式と結果へ戻すこともできます。"
+      );
+    }
+    const countDetail =
+      beforeCount !== null && afterCount !== null
+        ? "（" +
+          beforeCount.toLocaleString() +
+          " 件 → " +
+          afterCount.toLocaleString() +
+          " 件）"
+        : "";
+    return (
+      "ヒットが 0 件だったため検索式を自動修正しました" +
+      countDetail +
+      "。元の式と結果へ戻すこともできます。"
+    );
+  };
+
+  /**
+   * 自動修正を採用しなかったときに、完了通知へ添える説明文を組み立てる
+   * ヒット数の上限超過（hits_exploded）だけは件数と上限を示し、それ以外は共通の文言にする。
+   * @param {object} autoFixed - サーバー応答の data.autoFixed（無い場合も可）
+   * @returns {string}
+   */
+  window.formatAutoFixRejectNote = function (autoFixed) {
+    const af = autoFixed || {};
+    if (
+      af.reason === "hits_exploded" &&
+      typeof af.beforeTotalCount === "number" &&
+      typeof af.afterTotalCount === "number" &&
+      typeof af.maxTotalCount === "number"
+    ) {
+      return (
+        "自動修正後のヒット数が増えすぎたため（" +
+        af.beforeTotalCount.toLocaleString() +
+        " 件 → " +
+        af.afterTotalCount.toLocaleString() +
+        " 件、上限 " +
+        af.maxTotalCount.toLocaleString() +
+        " 件）、元の検索式を維持しています。"
+      );
+    }
+    return "自動修正を試みましたが改善しなかったため、元の検索式を維持しています。";
+  };
+
+  /**
+   * Gemini モデルの自動切り替えの通知文を取り出す（出す必要が無ければ空文字）
+   * 1 回の「Geminiで作成」で生成と自動修正が同じ切り替えをしたときに、同じ通知を 2 回出さないよう、
+   * 同じ操作の中で表示済みの文と一致すれば空文字を返す。
+   * @param {object} [data] - サーバー応答の data（modelFallbackNotice を持つ）
+   * @param {string} [shownNotice] - 同じ操作の中で表示済みの通知文
+   * @returns {string}
+   */
+  window.resolveModelFallbackNotice = function (data, shownNotice) {
+    const notice =
+      data && typeof data.modelFallbackNotice === "string"
+        ? data.modelFallbackNotice.trim()
+        : "";
+    return notice === String(shownNotice || "").trim() ? "" : notice;
+  };
+
+  // ============================================================
+  // 外部入力（チャット AI の回答・自作の検索式）の取り込み
+  // ============================================================
+
+  /**
+   * 外部入力の設定の既定値（初期データ埋め込み失敗時のフォールバック用）
+   * 正常時は getInitialAppState().externalFormula で上書きされる。サーバーの定数との一致は回帰テストが確かめる。
+   */
+  const DEFAULT_EXTERNAL_FORMULA_CONFIG = {
+    promptPrefix: "",
+    modelLabel: "外部入力",
+    maxChars: 5000,
+  };
+
+  /** サーバーから共有された外部入力の設定（getExternalFormulaConfig で読む） */
+  let externalFormulaConfig = Object.assign({}, DEFAULT_EXTERNAL_FORMULA_CONFIG);
+
+  /**
+   * サーバー（getInitialAppState）から受け取った外部入力の設定を反映する
+   * 不正な値や欠けた値は既定値に戻す。
+   * @param {object|null|undefined} config - { promptPrefix, modelLabel, maxChars }
+   */
+  window.applyExternalFormulaConfig = function (config) {
+    const src = config && typeof config === "object" ? config : {};
+    const defaults = DEFAULT_EXTERNAL_FORMULA_CONFIG;
+    externalFormulaConfig = {
+      // 後ろに検索語をつなぐので、末尾の空白は落とさない
+      promptPrefix:
+        typeof src.promptPrefix === "string" ? src.promptPrefix : defaults.promptPrefix,
+      modelLabel:
+        typeof src.modelLabel === "string" && src.modelLabel.trim()
+          ? src.modelLabel.trim()
+          : defaults.modelLabel,
+      maxChars:
+        Number.isInteger(src.maxChars) && src.maxChars > 0 ? src.maxChars : defaults.maxChars,
+    };
+  };
+
+  /**
+   * 外部入力の設定を返す（呼び出し側が書き換えても内部は変わらないようコピーを返す）
+   * @returns {{ promptPrefix: string, modelLabel: string, maxChars: number }}
+   */
+  window.getExternalFormulaConfig = function () {
+    return Object.assign({}, externalFormulaConfig);
+  };
+
+  /**
+   * 主要キーワードと著者名を、指示文に渡す検索語へまとめる（サーバーの combineSearchTermsFromParams と同じ結果）
+   * @param {string} keyword
+   * @param {string} [author]
+   * @returns {string} キーワードが空なら ""
+   */
+  window.combineSearchTerms = function (keyword, author) {
+    const kw = String(keyword || "").trim();
+    if (!kw) return "";
+    const au = String(author || "").trim();
+    return au ? kw + " (著者: " + au + ")" : kw;
+  };
+
+  /**
+   * チャット AI に貼る指示文を組み立てる
+   * @param {string} keyword
+   * @param {string} [author]
+   * @returns {string} キーワードが空、または指示文を受け取れていなければ ""
+   */
+  window.buildChatFormulaPrompt = function (keyword, author) {
+    const terms = window.combineSearchTerms(keyword, author);
+    const prefix = externalFormulaConfig.promptPrefix;
+    return terms && prefix ? prefix + terms : "";
+  };
+
+  /**
+   * 検索式に付けるモデル名と effort を、必ず同じ出どころの組で返す
+   * 別々に補うと、外部入力（effort は空）に前回の Gemini の effort が付いてしまう。
+   * @param {object} [data] - 今回の値（searchModel があればこちらの組を使う）
+   * @param {object} [prev] - 引き継ぎ元の値
+   * @returns {{ searchModel: string, searchEffort: string }}
+   */
+  window.resolveFormulaModelMeta = function (data, prev) {
+    const sources = [data, prev];
+    for (let i = 0; i < sources.length; i++) {
+      const src = sources[i] || {};
+      const model = String(src.searchModel || "").trim();
+      if (model) {
+        return { searchModel: model, searchEffort: String(src.searchEffort || "").trim() };
+      }
+    }
+    return { searchModel: "", searchEffort: "" };
+  };
+
+  /** 再読み込みに備えて保存する検索条件（collectSearchParams のキーのうち、新着差分を除く 7 項目） */
+  const SEARCH_FORM_DRAFT_KEYS = [
+    "keyword",
+    "author",
+    "paperType",
+    "yearPreset",
+    "yearRange",
+    "fullTextFree",
+    "sort",
+  ];
+
+  /**
+   * 再読み込みに備えてブラウザに保存する、検索条件と取り込みパネルの開閉の文字列を作る
+   * 貼り付けた内容・検索式・検索結果は含めない。
+   * @param {object} params - collectSearchParams の戻り値
+   * @param {boolean} isPanelOpen - 取り込みパネルを開いているか
+   * @returns {string}
+   */
+  window.serializeSearchFormDraft = function (params, isPanelOpen) {
+    const src = params || {};
+    const out = {};
+    SEARCH_FORM_DRAFT_KEYS.forEach(function (key) {
+      out[key] = typeof src[key] === "string" ? src[key] : "";
+    });
+    return JSON.stringify({ params: out, isPanelOpen: Boolean(isPanelOpen) });
+  };
+
+  /**
+   * serializeSearchFormDraft の文字列を読む
+   * @param {string|null} text
+   * @returns {{ params: object, isPanelOpen: boolean }|null} 無い・壊れているときは null
+   */
+  window.parseSearchFormDraft = function (text) {
+    try {
+      const saved = JSON.parse(text);
+      if (!saved || !saved.params || typeof saved.params !== "object") return null;
+      return JSON.parse(
+        window.serializeSearchFormDraft(saved.params, saved.isPanelOpen === true),
+      );
+    } catch (_e) {
+      return null;
+    }
+  };
+
+  /** 貼り付け全体の最大文字数（これを超えたら、ほかの処理をせずに止める） */
+  const PASTED_TEXT_MAX_CHARS = 50000;
+
+  /** タグも演算子も無い文章を、検索式の候補として確認に回す最大文字数 */
+  const PLAIN_FORMULA_MAX_CHARS = 200;
+
+  /**
+   * チャット AI への指示文そのもの（前の 3 つが生成用、後の 3 つが修正用）が貼られたことを見分ける目印
+   * サーバー側（js_search_formula.js の同名の定数）と同じ値にする。
+   */
+  const CHAT_PROMPT_MARKERS = [
+    "あなたはPubMedの文献検索エキスパート",
+    "# 設計手順",
+    "# 出力形式例",
+    "あなたはPubMedの検索式設計エキスパート",
+    "# 現在の総ヒット数",
+    "# 適用中の機械フィルタ",
+  ];
+
+  /** 日本語（句読点・かな・カナ・漢字・半角カナ）の判定。サーバー側の FORMULA_JAPANESE_PATTERN と同じ範囲にする */
+  const JAPANESE_CHAR_PATTERN = /[\u3001-\u30ff\u3400-\u9fff\uff66-\uff9f]/;
+
+  /**
+   * アプリの機械フィルタと重なるタグ（小文字。[pt:noexp] などの後ろの指定は外して比べる）
+   * 「発行年の条件」は、サーバー側（js_search_formula.js の MANUAL_DATE_TAGS）と同じ一覧にする。
+   */
+  const FILTER_TAG_GROUPS = [
+    {
+      label: "発行年の条件",
+      tags: [
+        "dp", "pdat", "epdat", "ppdat", "edat", "crdt", "mhda",
+        "publication date", "electronic publication date", "print publication date",
+        "date - publication", "date - entrez", "date - entry", "date - create", "date - mesh",
+        "entry date", "create date", "mesh date",
+      ],
+    },
+    { label: "論文タイプの条件", tags: ["pt", "ptyp", "publication type"] },
+    { label: "全文フリーなどの条件", tags: ["sb", "subset", "filter"] },
+  ];
+
+  /** 検索式の目印にするフィールドタグ（小文字。PubMed ヘルプの一覧と、その長い表記） */
+  const KNOWN_FIELD_TAGS = new Set(
+    [
+      "ad", "aid", "all", "au", "auid", "book", "cn", "cois", "dcom", "ed", "fau", "fir", "gr", "ip", "ir",
+      "isbn", "jid", "la", "lastau", "lid", "lr", "majr", "mesh", "mh", "nm", "ot", "pa", "pg", "pl", "pmid",
+      "ps", "pubn", "rn", "sh", "si", "ta", "ti", "tiab", "tt", "tw", "vi", "1au", "uid",
+      "affiliation", "all fields", "article identifier", "author", "author - corporate", "author - first",
+      "author - full", "author - identifier", "author - last", "author identifier", "completion date",
+      "conflict of interest statement", "conflict of interest statements", "corporate author", "date - completion",
+      "date - modification", "ec/rn number", "editor", "first author name", "full author name",
+      "full investigator name", "grant number", "grants and funding", "investigator", "issue", "journal", "language",
+      "last author name", "location id", "mesh major topic", "mesh subheading", "mesh subheadings", "mesh terms",
+      "modification date", "nlm unique id", "other term", "pagination", "personal name as subject",
+      "pharmacological action", "place of publication", "publisher", "secondary source id",
+      "supplementary concept", "text word", "text words", "title", "title/abstract", "transliterated title", "volume",
+    ].concat(
+      FILTER_TAG_GROUPS.reduce(function (acc, group) {
+        return acc.concat(group.tags);
+      }, []),
+    ),
+  );
+
+  /**
+   * あれば必ず英語の説明文とみなす語（検索語の語句にはまず現れない語と、文頭の形の語）
+   * すべて大文字の略語は検索語かもしれないので対象にしない
+   */
+  const STRONG_SENTENCE_WORD_PATTERN =
+    /(?:^|[^\w-])(?:[Tt]his|[Tt]hese|[Tt]hose|[Yy]ou|[Yy]our|[Nn]ote|[Hh]ere|[Pp]lease|[Cc]an|[Ww]ill|[Ss]hould|The|That|Is|Are|Was|Were|Use|Using|Include|Includes)(?![\w*[-])/;
+
+  /** 説明文にも、引用符なしの検索語句（alcohol use disorder[tiab]、fall in the elderly[tiab] など）にも現れる語 */
+  const WEAK_SENTENCE_WORD_PATTERN =
+    /(?:^|[^\w-])(?:the|that|is|are|was|were|use|using|include|includes)(?![\w*[-])/;
+
+  /** 貼り付けを止める・確認を求める理由の文（too_long と has_filter は値を入れて作る） */
+  const PASTED_FORMULA_MESSAGES = {
+    empty: "検索式が入力されていません。",
+    prompt_pasted:
+      "これはチャット AI への指示文です。チャット AI の回答をコピーして貼り付けてください。",
+    multiple: "検索式が複数見つかりました。使う 1 つだけを残してください。",
+    not_formula: "検索式が見つかりませんでした。検索式の部分だけを貼り付けてください。",
+    japanese: "検索式に日本語が含まれています。英語の検索式だけを残してください。",
+    quote: '引用符 (") が閉じていません。回答が途中で切れていないか確認してください。',
+    paren: "括弧 ( ) の数が合っていません。回答が途中で切れていないか確認してください。",
+    bracket: "角括弧 [ ] の対応が正しくありません。回答が途中で切れていないか確認してください。",
+    no_tag:
+      "フィールドタグ（[tiab] など）がありません。このままでよければ「このまま確認」を押してください。",
+    unsure:
+      "検索式かどうか判断できませんでした。内容を確かめ、よければ「このまま確認」を押してください。",
+  };
+
+  /**
+   * 貼り付けた文字の表記ゆれを直す（検索の意味を持つ * _ ~ : は変えない）
+   * 改行はここでは残す（消すと、行をまたいだ語が空白なしでつながるため）。
+   * @param {string} text
+   * @returns {string}
+   */
+  function normalizePastedText(text) {
+    return (
+      text
+        // 垂直タブ・改ページ・NEL も行の区切りとして扱う
+        .replace(/\r\n|[\r\u000b\u000c\u0085\u2028\u2029]/g, "\n")
+        .replace(/\t/g, " ")
+        // 単独サロゲートだけを除く（正しい組は残す）
+        .replace(/[\ud800-\udbff][\udc00-\udfff]|[\ud800-\udfff]/g, function (m) {
+          return m.length === 2 ? m : "";
+        })
+        // ゼロ幅文字・書字方向の指定・ソフトハイフン・BOM・改行以外の制御文字
+        .replace(
+          /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g,
+          "",
+        )
+        .replace(/[\uff01-\uff5e]/g, function (ch) {
+          return String.fromCharCode(ch.charCodeAt(0) - 0xfee0);
+        })
+        .replace(/[\u201c\u201d\u201e\u201f\u00ab\u00bb]/g, '"')
+        .replace(/[\u2018\u2019]/g, "'")
+        .replace(/[\u2010-\u2015\u2212]/g, "-")
+        .replace(/[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/g, " ")
+    );
+  }
+
+  /**
+   * 引用符で囲まれた部分を空白に置き換える（タグ・演算子・文章の語を引用符の外だけで探すため）
+   * @param {string} text
+   * @returns {string}
+   */
+  function blankQuotedText(text) {
+    return text.replace(/"[^"]*"/g, " ");
+  }
+
+  /**
+   * 引用符の外にある既知のフィールドタグを取り出す
+   * @param {string} text
+   * @returns {Array<{ raw: string, name: string }>} raw は [ ] を含む元の表記、name は小文字にして :noexp / :~N を外したもの
+   */
+  function extractKnownTags(text) {
+    const tags = [];
+    blankQuotedText(text).replace(/\[([^[\]]*)\]/g, function (raw, inner) {
+      const name = inner
+        .toLowerCase()
+        .replace(/\s+/g, " ")
+        .trim()
+        .replace(/ ?: ?(?:noexp|~ ?\d+)$/, "")
+        .replace(/ ?- ?/g, " - ");
+      if (KNOWN_FIELD_TAGS.has(name)) tags.push({ raw: raw, name: name });
+      return raw;
+    });
+    return tags;
+  }
+
+  /**
+   * 検索式に見えるか（既知のタグか、引用符の外の大文字の AND / OR / NOT を含むか）
+   * @param {string} text
+   * @returns {boolean}
+   */
+  function looksLikeFormula(text) {
+    return (
+      /\b(?:AND|OR|NOT)\b/.test(blankQuotedText(text)) || extractKnownTags(text).length > 0
+    );
+  }
+
+  /**
+   * 英語の説明文に見えるか
+   * 検索式は、演算子と括弧で区切った区間がどれも「語句[タグ]」の形になる。
+   * 語句にも現れる語（WEAK_SENTENCE_WORD_PATTERN）は、その形の区間にあれば検索語とみなす。
+   * @param {string} line
+   * @returns {boolean}
+   */
+  function looksLikeSentence(line) {
+    return blankQuotedText(line)
+      .split(/[()]|\b(?:AND|OR|NOT)\b/)
+      .some(function (segment) {
+        if (STRONG_SENTENCE_WORD_PATTERN.test(segment)) return true;
+        const isTaggedPhrase = /[^\s[\]]\[[^[\]]+\]$/.test(segment.trim());
+        return !isTaggedPhrase && WEAK_SENTENCE_WORD_PATTERN.test(segment);
+      });
+  }
+
+  /**
+   * 「検索式:」「**Search formula:**」「Search formula (PubMed):」のような見出しを行頭から外す
+   * 年の範囲（2020:2023[dp]）や、演算子を含む式の途中の ":" は見出しとみなさない。
+   * @param {string} line
+   * @returns {string}
+   */
+  function stripFormulaHeading(line) {
+    // ":" の直前の補足「(…)」までは見出しに含めてよい
+    const m = line.match(/^([^:"([]+(?:\([^:"()[\]]*\) *)?):(.*)$/);
+    if (!m) return line;
+    const label = m[1].trim();
+    const rest = m[2].trim();
+    const isLabel = /[^\d\s/.*_()-]/.test(label) && !/\b(?:AND|OR|NOT)\b/.test(label);
+    const isRange = /\d$/.test(label) && /^\d/.test(rest);
+    return isLabel && !isRange && looksLikeFormula(rest) ? rest : line;
+  }
+
+  /**
+   * 行の飾り（引用・見出し・箇条書きの記号、式の見出し、太字、バッククォート）を外す
+   * @param {string} line
+   * @returns {string}
+   */
+  function stripLineDecoration(line) {
+    const unwrap = function (text) {
+      return text
+        // 前方一致の * は 1 つだけなので、行の両端の ** は太字の記号とみなしてよい
+        .replace(/^\*\*|\*\*$/g, "")
+        .trim();
+    };
+    // バッククォートは検索式で意味を持たないので、語ごとに囲まれた場合も含めてすべて外す
+    const body = line
+      .replace(/\x60/g, "")
+      .trim()
+      .replace(/^(?:> ?)+/, "")
+      .replace(/^(?:#{1,6}|[-*+\u2022\u30fb]|\d{1,2}[.)]) +/, "");
+    return unwrap(stripFormulaHeading(unwrap(body)));
+  }
+
+  /**
+   * 引用符の外の丸括弧の深さと、引用符の開閉を数える
+   * @param {string} text
+   * @param {{ depth: number, inQuote: boolean }} [state] - 前の行までの状態
+   * @returns {{ depth: number, inQuote: boolean, broken: boolean }} broken は閉じ括弧が先に来たとき true
+   */
+  function scanParens(text, state) {
+    let depth = state ? state.depth : 0;
+    let inQuote = state ? state.inQuote : false;
+    let broken = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') inQuote = !inQuote;
+      else if (inQuote) continue;
+      else if (ch === "(") depth++;
+      else if (ch === ")" && --depth < 0) broken = true;
+    }
+    return { depth: depth, inQuote: inQuote, broken: broken };
+  }
+
+  /**
+   * 引用符の外の角括弧の対応を確かめる（開閉の不一致・入れ子・空を不可とする。サーバーの hasValidFormulaBrackets と同じ基準）
+   * @param {string} text
+   * @returns {boolean}
+   */
+  function hasValidBrackets(text) {
+    let inQuote = false;
+    let openAt = -1;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') {
+        inQuote = !inQuote;
+      } else if (inQuote) {
+        continue;
+      } else if (ch === "[") {
+        if (openAt !== -1) return false;
+        openAt = i;
+      } else if (ch === "]") {
+        if (openAt === -1 || text.slice(openAt + 1, i).trim() === "") return false;
+        openAt = -1;
+      }
+    }
+    return openAt === -1;
+  }
+
+  /**
+   * 文章から検索式の候補を集める
+   * 続く行は、括弧が閉じていないか、つなぎ目に演算子があるか、閉じ括弧で始まるときだけつなぐ
+   * （隣り合う 2 つの式を黙って 1 つにしないため）。
+   * @param {string} text - normalizePastedText 済みの文章
+   * @param {boolean} isCodeBlock - コードブロックの中身なら true（英語の説明文かどうかを調べない）
+   * @returns {{ formulas: string[], brokenByJapanese: boolean }}
+   *   brokenByJapanese は、式の続きにあたる行が日本語を含むために落とされたとき true
+   */
+  function collectFormulaCandidates(text, isCodeBlock) {
+    const formulas = [];
+    let brokenByJapanese = false;
+    let current = null; // { text, depth, inQuote }
+    let cutWhileOpen = false; // 括弧や引用符が開いたまま、日本語の行で候補を区切ったか
+    const flush = function () {
+      if (current && looksLikeFormula(current.text)) formulas.push(current.text);
+      current = null;
+    };
+
+    text.split("\n").forEach(function (rawLine) {
+      const line = stripLineDecoration(rawLine);
+      if (!line) return;
+      const startsJoined = /^(?:(?:AND|OR|NOT)\b|\))/.test(line);
+      const endsWithOperator = !!current && /\b(?:AND|OR|NOT)$/.test(current.text);
+      const isOpen = !!current && (current.depth > 0 || current.inQuote);
+
+      if (JAPANESE_CHAR_PATTERN.test(line)) {
+        // 「OR で結合しています」のような説明文は、式の続きとみなさない
+        const isDroppedPart =
+          endsWithOperator ||
+          ((startsJoined || isOpen) && extractKnownTags(line).length > 0);
+        if (current && isDroppedPart) brokenByJapanese = true;
+        cutWhileOpen = cutWhileOpen || isOpen;
+        flush();
+        return;
+      }
+      // 開いた括弧の途中で区切った後に式の続きが来たら、日本語の行も式の一部だった
+      // （続きが来なければ、途中で切れた式に説明文が続いただけなので、括弧の不足として扱う）
+      if (cutWhileOpen && !current && startsJoined) brokenByJapanese = true;
+      const isContinuation = !!current && (isOpen || endsWithOperator || startsJoined);
+      // タグも演算子も無い行は「Copy code」などの可能性があるので、式の途中にあるときだけ式の一部とみなす
+      const isFormulaLine =
+        looksLikeFormula(line) || /^[() ]+$/.test(line) || isOpen || endsWithOperator;
+      if (
+        !isFormulaLine ||
+        /[.!?:]$/.test(line) ||
+        (!isCodeBlock && looksLikeSentence(line))
+      ) {
+        flush();
+        return;
+      }
+
+      if (!isContinuation) flush();
+      const state = scanParens(line, current || undefined);
+      current = {
+        text: current ? current.text + " " + line : line,
+        depth: state.depth,
+        inQuote: state.inQuote,
+      };
+    });
+    flush();
+    return { formulas: formulas, brokenByJapanese: brokenByJapanese };
+  }
+
+  /**
+   * 文章をコードブロックの中身と全文に分ける（閉じ忘れは末尾まで）
+   * 開始の記号と同じ行が 1 語だけで、後に中身が続くときは、その語を言語名とみなして外す。
+   * @param {string} text
+   * @returns {{ blocks: string[], plainText: string }} plainText はコードブロックの記号と言語名を外した全文
+   */
+  function splitCodeBlocks(text) {
+    const parts = text.split(/\x60{3,}/).map(function (part, i) {
+      if (i % 2 === 0) return part;
+      const m = part.match(/^ *[\w+-]+ *\n([\s\S]*)$/);
+      return m && m[1].trim() ? m[1] : part;
+    });
+    return {
+      blocks: parts.filter(function (_part, i) {
+        return i % 2 === 1;
+      }),
+      plainText: parts.join("\n"),
+    };
+  }
+
+  /**
+   * 空白の違いだけの候補を同じ式とみなして 1 つにまとめる
+   * @param {string[]} formulas
+   * @returns {string[]}
+   */
+  function dedupeFormulas(formulas) {
+    const seen = new Set();
+    return formulas
+      .map(function (f) {
+        return f.replace(/\s+/g, " ").trim();
+      })
+      .filter(function (f) {
+        const key = f.replace(/([()]) | (?=[()])/g, "$1");
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+  }
+
+  /**
+   * 機械フィルタと重なるタグがあれば、見つかったものを並べた確認の文を返す（無ければ ""）
+   * @param {Array<{ raw: string, name: string }>} tags - extractKnownTags の戻り値
+   * @returns {string}
+   */
+  function buildFilterTagMessage(tags) {
+    const found = [];
+    FILTER_TAG_GROUPS.forEach(function (group) {
+      const raws = tags
+        .filter(function (tag) {
+          return group.tags.indexOf(tag.name) !== -1;
+        })
+        .map(function (tag) {
+          return tag.raw;
+        });
+      if (raws.length > 0) {
+        found.push(group.label + "（" + Array.from(new Set(raws)).join("・") + "）");
+      }
+    });
+    if (found.length === 0) return "";
+    return (
+      found.join("・") +
+      "が含まれています。削除するか、このままでよければ「このまま確認」を押してください。"
+    );
+  }
+
+  /**
+   * 貼り付けられた文章から PubMed の中核検索式を取り出し、そのまま使えるかを判定する
+   * 式の意味を変えないよう、直すのは normalizePastedText の置き換えだけにする。
+   * error の基準はサーバーの validateExternalFormula() と同じ（同じ入力例を両方に通す回帰テストでずれを検出する）。
+   *
+   * @param {string} rawText
+   * @returns {{ status: "ok"|"confirm"|"error", formula: string, reason: string, message: string }}
+   *   formula は error のとき ""、reason と message は ok のとき ""
+   */
+  window.parsePastedFormula = function (rawText) {
+    const fail = function (reason, message) {
+      return {
+        status: "error",
+        formula: "",
+        reason: reason,
+        message: message || PASTED_FORMULA_MESSAGES[reason],
+      };
+    };
+    const maxChars = externalFormulaConfig.maxChars;
+    const tooLongMessage =
+      "検索式が長すぎます（上限 " + maxChars.toLocaleString("en-US") + " 字）。";
+
+    const raw = String(rawText || "");
+    if (!raw.trim()) return fail("empty");
+    // 正規表現を通す前に全体の長さを確かめる
+    if (raw.length > PASTED_TEXT_MAX_CHARS) return fail("too_long", tooLongMessage);
+    const text = normalizePastedText(raw);
+    if (!text.trim()) return fail("empty");
+
+    // 指示文には検索式の例が入っているので、式を探す前に判定する
+    const isPrompt = CHAT_PROMPT_MARKERS.some(function (marker) {
+      return text.indexOf(marker) !== -1;
+    });
+    if (isPrompt) return fail("prompt_pasted");
+
+    const split = splitCodeBlocks(text);
+    const filledBlocks = split.blocks.filter(function (block) {
+      return block.trim() !== "";
+    });
+    let formulas = [];
+    let brokenByJapanese = false;
+    let source = ""; // 候補が見つかった範囲（全体を候補にするときも、この範囲の外の説明文は混ぜない）
+    const collect = function (part, isCodeBlock) {
+      const res = collectFormulaCandidates(part, isCodeBlock);
+      if (res.formulas.length > 0 && !source) source = part;
+      formulas = formulas.concat(res.formulas);
+      brokenByJapanese = brokenByJapanese || res.brokenByJapanese;
+    };
+    filledBlocks.forEach(function (block) {
+      collect(block, true);
+    });
+    // 式がコードブロックの外にある回答のため、中に無ければ全文から集め直す
+    if (formulas.length === 0) collect(split.plainText, false);
+    if (!source) source = filledBlocks.length === 1 ? filledBlocks[0] : split.plainText;
+    if (brokenByJapanese) return fail("japanese");
+    formulas = dedupeFormulas(formulas);
+    if (formulas.length > 1) return fail("multiple");
+
+    // 演算子で始まる・終わる候補は、前後の行を式とみなせずに落とした可能性がある
+    let formula = formulas[0] || "";
+    let isUnsure = !formula || /^(?:AND|OR|NOT)\b|\b(?:AND|OR|NOT)$/.test(formula);
+    if (isUnsure) {
+      const lines = source.split("\n").map(stripLineDecoration);
+      const hasJapanese = lines.some(function (line) {
+        return JAPANESE_CHAR_PATTERN.test(line);
+      });
+      if (!hasJapanese) {
+        formula = lines.join(" ").replace(/\s+/g, " ").trim();
+        if (!looksLikeFormula(formula) && formula.length > PLAIN_FORMULA_MAX_CHARS) {
+          return fail("not_formula");
+        }
+      } else if (!formula) {
+        const isMixed = lines.some(function (line) {
+          return JAPANESE_CHAR_PATTERN.test(line) && extractKnownTags(line).length > 0;
+        });
+        return fail(isMixed ? "japanese" : "not_formula");
+      }
+      if (!formula) return fail("not_formula");
+    }
+
+    if (formula.length > maxChars) return fail("too_long", tooLongMessage);
+    const parens = scanParens(formula);
+    if (parens.inQuote) return fail("quote");
+    if (parens.broken || parens.depth !== 0) return fail("paren");
+    if (!hasValidBrackets(formula)) return fail("bracket");
+
+    const confirm = function (reason, message) {
+      return {
+        status: "confirm",
+        formula: formula,
+        reason: reason,
+        message: message || PASTED_FORMULA_MESSAGES[reason],
+      };
+    };
+    const tags = extractKnownTags(formula);
+    const filterMessage = buildFilterTagMessage(tags);
+    if (filterMessage) return confirm("has_filter", filterMessage);
+    if (tags.length === 0) return confirm("no_tag");
+    if (isUnsure) return confirm("unsure");
+    return { status: "ok", formula: formula, reason: "", message: "" };
+  };
+
+  // ============================================================
+  // 検索結果のアブストラクト一括翻訳
+  // ============================================================
+
+  /**
+   * 検索結果の一括翻訳で送る照合キー（translateSearchOutputAbstractsChunk の targets）を作る
+   * visibleIndices の順に、未翻訳（needsAbstractTranslation が真）の論文だけを選ぶ。
+   * PMID の無い論文（PubMed_Output では通常起きない）、範囲外・重複・整数でない添字は飛ばす。
+   * @param {Array<object>} papers - 検索結果全件（appState.currentSearchResults）
+   * @param {Array<number>} visibleIndices - 絞り込み条件に一致する 0 始まりの添字（getVisibleSearchIndices の戻り値）
+   * @returns {Array<{ pmid: string, no: string }>} no は PubMed_Output の A 列と同じ「添字 + 1」
+   */
+  window.buildSearchTranslationTargets = function (papers, visibleIndices) {
+    const list = Array.isArray(papers) ? papers : [];
+    const indices = Array.isArray(visibleIndices) ? visibleIndices : [];
+    const seen = new Set();
+    const targets = [];
+    indices.forEach(function (rawIndex) {
+      // null や真偽値が 0 / 1 に化けないよう、数値と数字の文字列だけを添字として受け付ける
+      const index =
+        typeof rawIndex === "number"
+          ? rawIndex
+          : typeof rawIndex === "string" && rawIndex.trim() !== ""
+            ? Number(rawIndex)
+            : NaN;
+      if (!Number.isInteger(index) || index < 0 || index >= list.length) return;
+      if (seen.has(index)) return;
+      seen.add(index);
+      const paper = list[index];
+      if (!paper || typeof paper !== "object") return;
+      if (!window.needsAbstractTranslation(paper.Abstract, paper.PM_AbstractJa)) return;
+      const pmid = window.getPaperPmid(paper);
+      if (!pmid) return;
+      targets.push({ pmid: pmid, no: String(index + 1) });
+    });
+    return targets;
+  };
+
+  /**
+   * サーバーが書き込んだ訳（translateSearchOutputAbstractsChunk の data.translations）を検索結果の論文へ反映する
+   * papers[no - 1] があり、その PMID が pmid と一致し、text が空でないときだけ PM_AbstractJa に代入する。
+   * 詳細モーダルが同じオブジェクトを参照しているため、論文オブジェクトをその場で書き換える。
+   * @param {Array<object>} papers - 検索結果全件（翻訳開始時の appState.currentSearchResults）
+   * @param {Array<{ pmid: string, no: string, text: string }>} translations
+   * @returns {Array<number>} 反映した論文の 0 始まりの添字（重複なし、translations の順）
+   */
+  window.applySearchResultTranslations = function (papers, translations) {
+    const list = Array.isArray(papers) ? papers : [];
+    const items = Array.isArray(translations) ? translations : [];
+    const applied = [];
+    items.forEach(function (item) {
+      if (!item || typeof item !== "object") return;
+      const no =
+        typeof item.no === "number"
+          ? item.no
+          : typeof item.no === "string" && item.no.trim() !== ""
+            ? Number(item.no)
+            : NaN;
+      if (!Number.isInteger(no) || no < 1 || no > list.length) return;
+      const index = no - 1;
+      const paper = list[index];
+      if (!paper || typeof paper !== "object") return;
+      const pmid = item.pmid === undefined || item.pmid === null ? "" : String(item.pmid).trim();
+      if (!pmid || window.getPaperPmid(paper) !== pmid) return;
+      const text = typeof item.text === "string" ? item.text : "";
+      if (!text.trim()) return;
+      paper.PM_AbstractJa = text;
+      if (applied.indexOf(index) === -1) applied.push(index);
+    });
+    return applied;
+  };
+
+  // 読み込み完了の番兵（必ずファイル末尾に置く）。
+  // このファイルが構文エラー等で末尾まで実行されなかったことを html_js_main の初期化処理で検知するために使う。
+  // ファイル名は文字列で持つ（GAS はコメントを除去して配信するが、文字列は残るので失敗したファイルを特定できる）。
+  window.pubmeetLibLoadedParts = (window.pubmeetLibLoadedParts || []).concat("html_js_lib_search");
+  })();
+</script>

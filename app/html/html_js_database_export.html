@@ -1,0 +1,674 @@
+<script>
+  // ============================================================
+  // html_js_database_export.html
+  // 責務: 引用エクスポートモーダル（RIS / BibTeX / Vancouver。不足する引用書誌の一括取得）と
+  //       CSV / Excel 出力モーダル（読み込み済みデータからブラウザ内で生成する）
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+  const appState = window.PubMeetState;
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    // --- 要素取得 ---
+    const openExportCitationModalButton = document.getElementById(
+      "openExportCitationModalButton",
+    );
+
+    // 引用エクスポートモーダル
+    const exportCitationModal = document.getElementById("exportCitationModal");
+    const closeExportCitationModal = document.getElementById(
+      "closeExportCitationModal",
+    );
+    const cancelExportCitationButton = document.getElementById(
+      "cancelExportCitationButton",
+    );
+    const exportCitationScopeSelect = document.getElementById(
+      "export-citation-scope",
+    );
+    const exportCitationFormatSelect = document.getElementById(
+      "export-citation-format",
+    );
+    const generateCitationButton = document.getElementById(
+      "generateCitationButton",
+    );
+    const exportCitationFallbackNote = document.getElementById(
+      "export-citation-fallback-note",
+    );
+    const exportCitationFallbackNoteText = document.getElementById(
+      "export-citation-fallback-note-text",
+    );
+    const exportCitationPreview = document.getElementById(
+      "export-citation-preview",
+    );
+    const exportCitationStat = document.getElementById("export-citation-stat");
+    const copyExportCitationButton = document.getElementById(
+      "copyExportCitationButton",
+    );
+    const downloadCitationButton = document.getElementById(
+      "downloadCitationButton",
+    );
+
+    // CSV / Excel 出力モーダル
+    const openExportTableModalButton = document.getElementById(
+      "openExportTableModalButton",
+    );
+    const exportTableModal = document.getElementById("exportTableModal");
+    const closeExportTableModal = document.getElementById(
+      "closeExportTableModal",
+    );
+    const cancelExportTableButton = document.getElementById(
+      "cancelExportTableButton",
+    );
+    const exportTableSheetName = document.getElementById(
+      "export-table-sheet-name",
+    );
+    const exportTableStat = document.getElementById("export-table-stat");
+    const exportTableScopeSelect = document.getElementById("export-table-scope");
+    const exportTableOrderSelect = document.getElementById("export-table-order");
+    const exportTableCsvModeSelect = document.getElementById(
+      "export-table-csv-mode",
+    );
+    const exportTableFilenamePreview = document.getElementById(
+      "export-table-filename-preview",
+    );
+    const copyExportTableTsvButton = document.getElementById(
+      "copyExportTableTsvButton",
+    );
+    const downloadExportTableCsvButton = document.getElementById(
+      "downloadExportTableCsvButton",
+    );
+    const downloadExportTableXlsxButton = document.getElementById(
+      "downloadExportTableXlsxButton",
+    );
+
+    // --- 引用エクスポートモーダル（RIS / BibTeX / Vancouver） ---
+    function getExportTargetPapers(scope) {
+      const all = appState.currentDatabasePapers || [];
+      if (scope === "selected") {
+        return Array.from(appState.selectedDbPaperIndices)
+          .sort(function (a, b) {
+            return a - b;
+          })
+          .map(function (idx) {
+            return all[idx];
+          })
+          .filter(Boolean);
+      }
+      if (scope === "visible") {
+        return (appState.dbFilteredIndices || [])
+          .map(function (idx) {
+            return all[idx];
+          })
+          .filter(Boolean);
+      }
+      return all.slice();
+    }
+
+    function renderExportCitationOutput(targetPapers) {
+      if (!exportCitationPreview) return;
+      window.clearCopyFeedback();
+      const format = exportCitationFormatSelect
+        ? exportCitationFormatSelect.value
+        : "ris";
+      const mergedList = targetPapers.map(function (p) {
+        const pmid = window.getPaperPmid(p);
+        const fetched = pmid ? appState.citationMetadataCache[pmid] : null;
+        return window.mergePaperWithCitationMetadata(p, fetched);
+      });
+      const fallbackCount = mergedList.filter(function (m) {
+        return m.citationFallback;
+      }).length;
+
+      let outputText = "";
+      if (format === "bibtex") {
+        outputText = window.formatPapersToBibTeX(mergedList);
+      } else if (format === "vancouver") {
+        outputText = window.formatPapersToVancouver(mergedList);
+      } else {
+        outputText = window.formatPapersToRIS(mergedList);
+      }
+
+      exportCitationPreview.value = outputText;
+      const hasOutput = outputText.trim() !== "";
+      if (copyExportCitationButton) {
+        copyExportCitationButton.disabled = !hasOutput;
+      }
+      if (downloadCitationButton) {
+        downloadCitationButton.disabled = !hasOutput;
+      }
+      if (exportCitationStat) {
+        const fmtLabel =
+          format === "bibtex"
+            ? "BibTeX"
+            : format === "vancouver"
+              ? "Vancouver"
+              : "RIS";
+        exportCitationStat.textContent = `${mergedList.length}件 / ${fmtLabel}`;
+      }
+      if (exportCitationFallbackNote && exportCitationFallbackNoteText) {
+        if (fallbackCount > 0) {
+          exportCitationFallbackNoteText.textContent = `${fallbackCount}件は PMID 未登録または PubMed から書誌を取得できなかったため、シートの値から簡易生成しています（著者名は姓名分割せず出力し、巻・号・ページ等は省略されます）。`;
+          exportCitationFallbackNote.style.display = "flex";
+        } else {
+          exportCitationFallbackNote.style.display = "none";
+        }
+      }
+    }
+
+    function refreshExportScopeOptionLabels() {
+      if (!exportCitationScopeSelect) return;
+      const selCount = appState.selectedDbPaperIndices.size;
+      const visCount = (appState.dbFilteredIndices || []).length;
+      const allCount = (appState.currentDatabasePapers || []).length;
+      const opts = exportCitationScopeSelect.options;
+      for (let i = 0; i < opts.length; i++) {
+        if (opts[i].value === "selected") {
+          opts[i].textContent = `選択中の論文 (${selCount}件)`;
+          opts[i].disabled = selCount === 0;
+        } else if (opts[i].value === "visible") {
+          opts[i].textContent = `現在の絞り込み結果 (${visCount}件)`;
+          opts[i].disabled = visCount === 0;
+        } else if (opts[i].value === "all") {
+          opts[i].textContent = `シート全件 (${allCount}件)`;
+        }
+      }
+    }
+
+    function openExportCitationModal() {
+      if (!exportCitationModal) return;
+      const all = appState.currentDatabasePapers || [];
+      if (all.length === 0) {
+        window.showToast(
+          "info",
+          "出力対象なし",
+          "先に論文データがあるデータベースシートを読み込んでください。",
+        );
+        return;
+      }
+      refreshExportScopeOptionLabels();
+      if (exportCitationScopeSelect) {
+        if (appState.selectedDbPaperIndices.size > 0) {
+          exportCitationScopeSelect.value = "selected";
+        } else if (
+          window.hasActiveDatabaseFilters() &&
+          appState.dbFilteredIndices.length > 0
+        ) {
+          exportCitationScopeSelect.value = "visible";
+        } else {
+          exportCitationScopeSelect.value = "all";
+        }
+      }
+      if (exportCitationPreview) exportCitationPreview.value = "";
+      if (exportCitationStat) exportCitationStat.textContent = "";
+      if (exportCitationFallbackNote) {
+        exportCitationFallbackNote.style.display = "none";
+      }
+      if (copyExportCitationButton) copyExportCitationButton.disabled = true;
+      if (downloadCitationButton) downloadCitationButton.disabled = true;
+
+      // 対象 PMID がすべてキャッシュ済みなら開いた瞬間にプレビューを生成する
+      const initialScope = exportCitationScopeSelect
+        ? exportCitationScopeSelect.value
+        : "all";
+      const targets = getExportTargetPapers(initialScope);
+      const hasUncached = targets.some(function (p) {
+        const pmid = window.getPaperPmid(p);
+        return pmid && !appState.citationMetadataCache[pmid];
+      });
+      if (targets.length > 0 && !hasUncached) {
+        renderExportCitationOutput(targets);
+      }
+      exportCitationModal.classList.add("show");
+    }
+
+    if (openExportCitationModalButton) {
+      openExportCitationModalButton.addEventListener("click", function () {
+        openExportCitationModal();
+      });
+    }
+    [closeExportCitationModal, cancelExportCitationButton].forEach(
+      function (btn) {
+        if (!btn) return;
+        btn.addEventListener("click", function () {
+          if (exportCitationModal) exportCitationModal.classList.remove("show");
+        });
+      },
+    );
+
+    if (exportCitationFormatSelect) {
+      exportCitationFormatSelect.addEventListener("change", function () {
+        if (exportCitationPreview && exportCitationPreview.value.trim() !== "") {
+          const scope = exportCitationScopeSelect
+            ? exportCitationScopeSelect.value
+            : "all";
+          renderExportCitationOutput(getExportTargetPapers(scope));
+        }
+      });
+    }
+    if (exportCitationScopeSelect) {
+      exportCitationScopeSelect.addEventListener("change", function () {
+        const targets = getExportTargetPapers(this.value);
+        const hasUncached = targets.some(function (p) {
+          const pmid = window.getPaperPmid(p);
+          return pmid && !appState.citationMetadataCache[pmid];
+        });
+        if (targets.length > 0 && !hasUncached) {
+          renderExportCitationOutput(targets);
+        } else if (exportCitationPreview) {
+          window.clearCopyFeedback();
+          exportCitationPreview.value = "";
+          if (exportCitationStat) exportCitationStat.textContent = "";
+          if (exportCitationFallbackNote) {
+            exportCitationFallbackNote.style.display = "none";
+          }
+          if (copyExportCitationButton) copyExportCitationButton.disabled = true;
+          if (downloadCitationButton) downloadCitationButton.disabled = true;
+        }
+      });
+    }
+
+    if (generateCitationButton) {
+      generateCitationButton.addEventListener("click", function () {
+        const scope = exportCitationScopeSelect
+          ? exportCitationScopeSelect.value
+          : "all";
+        const targets = getExportTargetPapers(scope);
+        if (targets.length === 0) {
+          window.showToast(
+            "info",
+            "出力対象なし",
+            "対象範囲に論文がありません。",
+          );
+          return;
+        }
+
+        const uncachedSet = new Set();
+        const uncachedPmids = [];
+        targets.forEach(function (p) {
+          const pmid = window.getPaperPmid(p);
+          if (
+            pmid &&
+            !appState.citationMetadataCache[pmid] &&
+            !uncachedSet.has(pmid)
+          ) {
+            uncachedSet.add(pmid);
+            uncachedPmids.push(pmid);
+          }
+        });
+
+        if (uncachedPmids.length === 0) {
+          renderExportCitationOutput(targets);
+          window.showToast(
+            "success",
+            "引用テキスト生成完了",
+            `${targets.length}件の引用テキストを生成しました。`,
+          );
+          return;
+        }
+
+        window.callServerInChunks("fetchCitationMetadataChunk", uncachedPmids, {
+          chunkSize: 100,
+          operation: "引用書誌の取得",
+          progressLabel: "PubMed から構造化書誌を取得中",
+          // 実行開始が確定してから操作を止める（別の処理の実行中で開始できなかったときにボタンが固まらないように）
+          onStart: function () {
+            if (exportCitationScopeSelect) {
+              exportCitationScopeSelect.disabled = true;
+            }
+            generateCitationButton.disabled = true;
+          },
+          buildParams: function (chunkPmids) {
+            return { pmids: chunkPmids };
+          },
+          onChunkSuccess: function (response) {
+            const map =
+              response && response.data && response.data.metadataByPmid
+                ? response.data.metadataByPmid
+                : {};
+            Object.keys(map).forEach(function (pmid) {
+              appState.citationMetadataCache[pmid] = map[pmid];
+            });
+          },
+          onComplete: function (summary) {
+            if (exportCitationScopeSelect) {
+              exportCitationScopeSelect.disabled = false;
+            }
+            generateCitationButton.disabled = false;
+            // 現在選択されている出力対象と一致していることを確認して描画する
+            const currentScope = exportCitationScopeSelect
+              ? exportCitationScopeSelect.value
+              : scope;
+            const currentTargets =
+              currentScope === scope ? targets : getExportTargetPapers(currentScope);
+            renderExportCitationOutput(currentTargets);
+            if (!summary.error && !summary.cancelled) {
+              window.showToast(
+                "success",
+                "引用テキスト生成完了",
+                `${currentTargets.length}件の引用テキストを生成しました。`,
+              );
+            }
+          },
+        });
+      });
+    }
+
+    if (copyExportCitationButton && exportCitationPreview) {
+      copyExportCitationButton.addEventListener("click", function () {
+        const format = exportCitationFormatSelect
+          ? exportCitationFormatSelect.value
+          : "ris";
+        const labelMap = {
+          ris: "RIS引用データ",
+          bibtex: "BibTeX引用データ",
+          vancouver: "Vancouver引用リスト",
+        };
+        window.copyTextToClipboard(exportCitationPreview.value, {
+          label: labelMap[format] || "引用データ",
+          fallbackInput: exportCitationPreview,
+          feedbackButton: copyExportCitationButton,
+        });
+      });
+    }
+
+    if (downloadCitationButton && exportCitationPreview) {
+      downloadCitationButton.addEventListener("click", function () {
+        const text = exportCitationPreview.value;
+        if (!text) return;
+        const format = exportCitationFormatSelect
+          ? exportCitationFormatSelect.value
+          : "ris";
+        const extMap = { ris: "ris", bibtex: "bib", vancouver: "txt" };
+        const mimeMap = {
+          ris: "application/x-research-info-systems;charset=utf-8",
+          bibtex: "application/x-bibtex;charset=utf-8",
+          vancouver: "text/plain;charset=utf-8",
+        };
+        const sheetBase = String(
+          appState.currentLoadedDatabaseSheet || "pubmeet_citations",
+        ).replace(/[\\/:*?"<>|\s]+/g, "_");
+        const filename = `${sheetBase}.${extMap[format] || "txt"}`;
+
+        let started = false;
+        try {
+          const blob = new Blob([text], {
+            type: mimeMap[format] || "text/plain;charset=utf-8",
+          });
+          started = window.downloadBlobFile(blob, filename);
+        } catch (dlErr) {
+          console.error("引用ファイルダウンロード失敗:", dlErr);
+        }
+        if (started) {
+          window.showToast(
+            "info",
+            "ダウンロードを開始しました",
+            `「${filename}」の保存が開始されない場合は、「クリップボードにコピー」をご利用ください。`,
+          );
+        } else {
+          window.showToast(
+            "warning",
+            "ダウンロードできませんでした",
+            "お使いのブラウザ環境ではファイル保存が制限されている可能性があります。「クリップボードにコピー」をご利用ください。",
+          );
+        }
+      });
+    }
+
+    // --- CSV / Excel 出力モーダル（読み込み済みデータからブラウザ内で生成。排他ジョブにしない） ---
+    const XLSX_MIME_TYPE =
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+    /** モーダルの現在の設定値を読む */
+    function getExportTableOptions() {
+      return {
+        scope: exportTableScopeSelect ? exportTableScopeSelect.value : "all",
+        order: exportTableOrderSelect ? exportTableOrderSelect.value : "sheet",
+        csvMode: exportTableCsvModeSelect
+          ? exportTableCsvModeSelect.value
+          : "excel",
+      };
+    }
+
+    /**
+     * 現在の設定で出力する論文を集める（ボタンを押した時点の読み込み済みデータを使う）
+     * @returns {{papers: Array<object>, sheetName: string, options: object}}
+     */
+    function collectExportTablePapers() {
+      const all = appState.currentDatabasePapers || [];
+      const options = getExportTableOptions();
+      const indices = window.resolveDatabaseExportIndices(all, {
+        scope: options.scope,
+        order: options.order,
+        filteredIndices: appState.dbFilteredIndices,
+        selectedIndices: appState.selectedDbPaperIndices,
+        sortBy: (appState.dbFilterState || {}).sortBy,
+      });
+      return {
+        papers: indices
+          .map(function (idx) {
+            return all[idx];
+          })
+          .filter(Boolean),
+        sheetName: String(appState.currentLoadedDatabaseSheet || ""),
+        options: options,
+      };
+    }
+
+    /** 出力対象の件数ラベルを更新し、0 件の選択肢を無効にする */
+    function refreshExportTableScopeLabels() {
+      if (!exportTableScopeSelect) return;
+      const selCount = appState.selectedDbPaperIndices.size;
+      const visCount = (appState.dbFilteredIndices || []).length;
+      const allCount = (appState.currentDatabasePapers || []).length;
+      const opts = exportTableScopeSelect.options;
+      for (let i = 0; i < opts.length; i++) {
+        if (opts[i].value === "selected") {
+          opts[i].textContent = `選択中の論文 (${selCount}件)`;
+          opts[i].disabled = selCount === 0;
+        } else if (opts[i].value === "visible") {
+          opts[i].textContent = `現在の絞り込み結果 (${visCount}件)`;
+          opts[i].disabled = visCount === 0;
+        } else if (opts[i].value === "all") {
+          opts[i].textContent = `シート全件 (${allCount}件)`;
+        }
+      }
+      const current = exportTableScopeSelect.selectedOptions[0];
+      if (current && current.disabled) exportTableScopeSelect.value = "all";
+    }
+
+    /** 出力対象に応じたファイル名の付加語（シート全件は付けない） */
+    function getExportTableFileSuffix(scope) {
+      if (scope === "visible") return "filtered";
+      if (scope === "selected") return "selected";
+      return "";
+    }
+
+    /** 件数バッジ・ファイル名プレビュー・ボタンの活性を更新する */
+    function refreshExportTableSummary() {
+      window.clearCopyFeedback();
+      const collected = collectExportTablePapers();
+      const count = collected.papers.length;
+      const suffix = getExportTableFileSuffix(collected.options.scope);
+      if (exportTableSheetName) {
+        exportTableSheetName.textContent = collected.sheetName;
+      }
+      if (exportTableStat) exportTableStat.textContent = `${count}件を出力`;
+      if (exportTableFilenamePreview) {
+        exportTableFilenamePreview.textContent =
+          window.sanitizeExportFilename(
+            collected.sheetName,
+            suffix,
+            "xlsx",
+            new Date(),
+          ) + " / .csv";
+      }
+      [
+        copyExportTableTsvButton,
+        downloadExportTableCsvButton,
+        downloadExportTableXlsxButton,
+      ].forEach(function (btn) {
+        if (btn) btn.disabled = count === 0;
+      });
+    }
+
+    function openExportTableModal() {
+      if (!exportTableModal) return;
+      if ((appState.currentDatabasePapers || []).length === 0) {
+        window.showToast(
+          "info",
+          "出力対象なし",
+          "先に論文データがあるデータベースシートを読み込んでください。",
+        );
+        return;
+      }
+      // シート単位のダウンロードが主目的のため、開くたびに「シート全件」を既定にする
+      if (exportTableScopeSelect) exportTableScopeSelect.value = "all";
+      refreshExportTableScopeLabels();
+      refreshExportTableSummary();
+      exportTableModal.classList.add("show");
+    }
+
+    /**
+     * 現在の設定で表データを作る。対象が 0 件ならトーストを出して null を返す
+     * @returns {{table: object, count: number, sheetName: string, options: object, date: Date, filename: function(string): string}|null}
+     */
+    function prepareExportTable() {
+      refreshExportTableScopeLabels();
+      const collected = collectExportTablePapers();
+      if (collected.papers.length === 0) {
+        window.showToast(
+          "info",
+          "出力対象なし",
+          "対象範囲に論文がありません。",
+        );
+        refreshExportTableSummary();
+        return null;
+      }
+      const options = collected.options;
+      const suffix = getExportTableFileSuffix(options.scope);
+      const now = new Date();
+      return {
+        table: window.buildDatabaseExportTable(collected.papers),
+        count: collected.papers.length,
+        sheetName: collected.sheetName,
+        options: options,
+        date: now,
+        filename: function (ext) {
+          return window.sanitizeExportFilename(
+            collected.sheetName,
+            suffix,
+            ext,
+            now,
+          );
+        },
+      };
+    }
+
+    /** 生成したファイルのダウンロードを開始し、結果をトーストで知らせる */
+    function startExportTableDownload(blob, filename, count) {
+      if (window.downloadBlobFile(blob, filename)) {
+        window.showToast(
+          "info",
+          "ダウンロードを開始しました",
+          `「${filename}」（${count}件）を保存します。保存が始まらない場合は「TSV コピー」をご利用ください。`,
+        );
+      } else {
+        window.showToast(
+          "warning",
+          "ダウンロードできませんでした",
+          "お使いのブラウザ環境ではファイル保存が制限されている可能性があります。「TSV コピー」で Excel へ貼り付けてください。",
+        );
+      }
+    }
+
+    if (openExportTableModalButton) {
+      openExportTableModalButton.addEventListener("click", function () {
+        openExportTableModal();
+      });
+    }
+    [closeExportTableModal, cancelExportTableButton].forEach(function (btn) {
+      if (!btn) return;
+      btn.addEventListener("click", function () {
+        if (exportTableModal) exportTableModal.classList.remove("show");
+      });
+    });
+    [
+      exportTableScopeSelect,
+      exportTableOrderSelect,
+      exportTableCsvModeSelect,
+    ].forEach(function (el) {
+      if (!el) return;
+      el.addEventListener("change", refreshExportTableSummary);
+    });
+
+    if (downloadExportTableXlsxButton) {
+      downloadExportTableXlsxButton.addEventListener("click", function () {
+        const prepared = prepareExportTable();
+        if (!prepared) return;
+        const filename = prepared.filename("xlsx");
+        let blob = null;
+        try {
+          const bytes = window.buildXlsxUint8Array(prepared.table, {
+            sheetName: prepared.sheetName,
+            date: prepared.date,
+          });
+          blob = new Blob([bytes], { type: XLSX_MIME_TYPE });
+        } catch (err) {
+          console.error("Excel ファイルの生成に失敗:", err);
+          window.showToast(
+            "error",
+            "Excel ファイルを作成できませんでした",
+            err && err.message ? err.message : String(err),
+          );
+          return;
+        }
+        startExportTableDownload(blob, filename, prepared.count);
+      });
+    }
+
+    if (downloadExportTableCsvButton) {
+      downloadExportTableCsvButton.addEventListener("click", function () {
+        const prepared = prepareExportTable();
+        if (!prepared) return;
+        const forExcel = prepared.options.csvMode !== "plain";
+        const filename = prepared.filename("csv");
+        let blob = null;
+        try {
+          const csvText = window.formatTableToCSV(prepared.table, {
+            bom: forExcel,
+            guardFormula: forExcel,
+          });
+          blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
+        } catch (err) {
+          console.error("CSV ファイルの生成に失敗:", err);
+          window.showToast(
+            "error",
+            "CSV ファイルを作成できませんでした",
+            err && err.message ? err.message : String(err),
+          );
+          return;
+        }
+        startExportTableDownload(blob, filename, prepared.count);
+      });
+    }
+
+    if (copyExportTableTsvButton) {
+      copyExportTableTsvButton.addEventListener("click", function () {
+        const prepared = prepareExportTable();
+        if (!prepared) return;
+        window.copyTextToClipboard(window.formatTableToTSV(prepared.table), {
+          label: `${prepared.count}件の表データ（TSV）`,
+          feedbackButton: copyExportTableTsvButton,
+        });
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

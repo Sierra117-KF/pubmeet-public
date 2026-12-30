@@ -1,0 +1,666 @@
+<script>
+  // ============================================================
+  // html_js_settings.html
+  // 責務: 設定の保存・読み込み・システムステータス取得（検索式生成・調整用モデル 1 系統）・バージョン情報
+  //
+  // - ファイル全体を IIFE で包み（字下げはファイル全体の IIFE の分を増やさない）、他ファイルから呼ぶ関数だけを
+  //   window.xxx に置く。複数ファイルで共有する状態は html_js_state.html の window.PubMeetState
+  //   （各ファイルでは appState）にあり、各状態を書き換えてよいファイル（Write オーナー）はそこに書いてある
+  // ============================================================
+  (function () {
+
+  // --- サーバーから取得したモデル定義（getGeminiModels の戻り値）を保持 ---
+  let geminiModelCatalog = [];
+
+  /** モデル一覧が読み込み済みかどうかを返す（設定ページ切り替え時の復旧判定用） */
+  window.hasModelCatalog = function () {
+    return geminiModelCatalog.length > 0;
+  };
+
+  /**
+   * 選択中モデルが対応する reasoning effort でセレクトを再構築する
+   * @param {HTMLSelectElement} effortSelect - effort用セレクト
+   * @param {string} modelId - 選択中のモデルID
+   * @param {string} preferred - 選択したい値（非対応ならモデルのデフォルト）
+   */
+  function rebuildEffortOptions(effortSelect, modelId, preferred) {
+    if (!effortSelect) return;
+    const model = geminiModelCatalog.find(function (m) {
+      return m.id === modelId;
+    });
+    effortSelect.innerHTML = "";
+    if (!model) return;
+    model.thinkingLevels.forEach(function (lv) {
+      const opt = document.createElement("option");
+      opt.value = lv.value;
+      opt.textContent =
+        lv.label + (lv.value === model.defaultThinkingLevel ? " ※既定" : "");
+      effortSelect.appendChild(opt);
+    });
+    const supported = model.thinkingLevels.some(function (lv) {
+      return lv.value === preferred;
+    });
+    effortSelect.value = supported ? preferred : model.defaultThinkingLevel;
+  }
+
+  /**
+   * モデル・effortのセレクト組に値を反映する
+   * @param {HTMLSelectElement} modelSelect
+   * @param {HTMLSelectElement} effortSelect
+   * @param {string} modelId
+   * @param {string} effort
+   */
+  function applyModelAndEffort(modelSelect, effortSelect, modelId, effort) {
+    if (!modelSelect) return;
+    if (modelId) {
+      const exists = geminiModelCatalog.some(function (m) {
+        return m.id === modelId;
+      });
+      if (exists) {
+        modelSelect.value = modelId;
+      } else if (geminiModelCatalog.length > 0) {
+        modelSelect.value = geminiModelCatalog[0].id;
+      }
+    }
+    rebuildEffortOptions(effortSelect, modelSelect.value, effort);
+  }
+
+  /**
+   * 何度呼ばれても最初の 1 回だけ fn を実行する関数を返す
+   * callServer は同期例外のとき onError を呼んだうえで false も返すため、
+   * 「送信されなかったら呼ぶ」後始末と重なっても完了コールバックを 2 回呼ばないようにする。
+   * @param {function(): void} [fn]
+   * @return {function(): void}
+   */
+  function createOnceCallback(fn) {
+    let called = false;
+    return function () {
+      if (called || typeof fn !== "function") return;
+      called = true;
+      fn();
+    };
+  }
+
+  // --- 取得済みデータを画面に反映する関数（初期データ埋め込みとサーバー取得の両方から使う） ---
+
+  /**
+   * モデル一覧（getGeminiModels の戻り値）で検索式生成・調整用モデル選択を作り直す
+   * @param {Array<object>} models
+   */
+  window.applyModelCatalog = function (models) {
+    if (!models || models.length === 0) return;
+    geminiModelCatalog = models;
+    const modelSelect = document.getElementById("search-formula-model");
+    const effortSelect = document.getElementById("search-formula-effort");
+    if (!modelSelect) return;
+    modelSelect.innerHTML = "";
+    models.forEach(function (model) {
+      const opt = document.createElement("option");
+      opt.value = model.id;
+      opt.textContent = model.label + "（" + model.id + "）";
+      modelSelect.appendChild(opt);
+    });
+    applyModelAndEffort(modelSelect, effortSelect);
+  };
+
+  /**
+   * 検索式生成・調整のモデル設定（loadSettings の戻り値）を反映する
+   * @param {object} settings
+   * @return {boolean} 反映できたか
+   */
+  window.applySettings = function (settings) {
+    if (!settings) return false;
+    applyModelAndEffort(
+      document.getElementById("search-formula-model"),
+      document.getElementById("search-formula-effort"),
+      settings.searchFormulaModel,
+      settings.searchFormulaEffort,
+    );
+    return true;
+  };
+
+  /**
+   * API キーの設定有無（真偽値のみ）を設定画面のバッジと「削除」ボタンに反映する
+   * @param {{ gemini?: boolean, ncbi?: boolean }|null} apiKeyStatus
+   */
+  window.applyApiKeyStatus = function (apiKeyStatus) {
+    if (!apiKeyStatus || typeof apiKeyStatus !== "object") return;
+    // どちらのキーも未設定で動く（Gemini が無くても、チャット AI の回答や自作の検索式で検索できる）ので、
+    // 警告色にせず「未設定（推奨）」と出す
+    const renderStatus = function (elId, deleteButtonId, isConfigured) {
+      const deleteButton = document.getElementById(deleteButtonId);
+      if (deleteButton) deleteButton.hidden = !isConfigured;
+      const el = document.getElementById(elId);
+      if (!el) return;
+      if (isConfigured) {
+        el.className = "api-key-status-badge is-configured";
+        el.innerHTML =
+          '<i class="fas fa-check-circle" aria-hidden="true"></i> 設定済み';
+      } else {
+        el.className = "api-key-status-badge is-optional";
+        el.innerHTML =
+          '<i class="fas fa-minus-circle" aria-hidden="true"></i> 未設定（推奨）';
+      }
+    };
+    renderStatus("gemini-api-key-status", "deleteGeminiApiKeyButton", !!apiKeyStatus.gemini);
+    renderStatus("ncbi-api-key-status", "deleteNcbiApiKeyButton", !!apiKeyStatus.ncbi);
+  };
+
+  /**
+   * API キー設定状態の取得失敗時にバッジをエラー表示へ切り替える
+   */
+  function applyApiKeyStatusError() {
+    ["gemini-api-key-status", "ncbi-api-key-status"].forEach(function (elId) {
+      const el = document.getElementById(elId);
+      if (!el) return;
+      el.className = "api-key-status-badge is-error";
+      el.innerHTML =
+        '<i class="fas fa-times-circle" aria-hidden="true"></i> 取得失敗';
+    });
+  }
+
+  /**
+   * システムステータス（getSystemStatus の戻り値）をステータスバーと API キー設定バッジに反映する
+   * @param {object} response - { success, data?: { status, type, apiKeyStatus? } }
+   */
+  window.applySystemStatus = function (response) {
+    if (response && response.success && response.data) {
+      window.updateStatus(
+        response.data.status || "システムの準備ができました。",
+        response.data.type || "info",
+      );
+      if (response.data.apiKeyStatus) {
+        window.applyApiKeyStatus(response.data.apiKeyStatus);
+      }
+      if (response.data.type === "warning") {
+        window.showToast("warning", "システム警告", response.data.status);
+      }
+    } else {
+      window.updateStatus("ステータスの取得に失敗しました。", "error");
+      applyApiKeyStatusError();
+    }
+  };
+
+  // --- サーバーから取得する関数（window. に公開） ---
+
+  /**
+   * モデル一覧をサーバーから取得し、続けて保存済み設定を読み込む
+   * @param {function(): void} [onComplete] - 設定読み込み完了後（または失敗後）のコールバック
+   */
+  window.refreshModelCatalog = function (onComplete) {
+    const done = createOnceCallback(onComplete);
+    const sent = window.callServer("getGeminiModels", undefined, {
+      operation: "モデルリスト取得",
+      raw: true,
+      quiet: true,
+      onSuccess: function (models) {
+        window.applyModelCatalog(models);
+        window.refreshSettings(done);
+      },
+      onError: function () {
+        done();
+      },
+    });
+    // 送信されなかったときもコールバックを必ず呼ぶ（後続のモデル一覧同期が止まらないように）
+    if (!sent) done();
+  };
+
+  /**
+   * 裏でリモートのモデルカタログを同期し、表示中の一覧と違う場合だけ画面の選択肢へ反映する
+   * 参照系として非排他・quiet で呼び出し、設定画面で未保存の選択がある場合は可能な限り維持する。
+   * サーバーの changed は「保存済みカタログとの差」なので、別タブが先に同期を済ませていると
+   * false になる。表示中の一覧との差も比べ、古い一覧のまま残らないようにする。
+   */
+  window.syncModelCatalogInBackground = function () {
+    window.callServer("syncGeminiModelCatalog", undefined, {
+      operation: "モデル一覧同期",
+      quiet: true,
+      lockKey: "syncGeminiModelCatalog",
+      onSuccess: function (response) {
+        const data = response && response.data ? response.data : null;
+        if (!data || !Array.isArray(data.models) || data.models.length === 0) {
+          return;
+        }
+        const catalogWasEmpty = !window.hasModelCatalog();
+        const differsFromDisplayed =
+          JSON.stringify(geminiModelCatalog) !== JSON.stringify(data.models);
+        if (!data.changed && !catalogWasEmpty && !differsFromDisplayed) {
+          return;
+        }
+
+        const modelSelect = document.getElementById("search-formula-model");
+        const effortSelect = document.getElementById("search-formula-effort");
+        const currentModelId = modelSelect ? modelSelect.value : "";
+        const currentEffort = effortSelect ? effortSelect.value : "";
+        const replacedFrom = data.replacedFrom || "";
+        const existsIn = function (catalog, modelId) {
+          return catalog.some(function (m) {
+            return m.id === modelId;
+          });
+        };
+        const findLabel = function (catalog, modelId) {
+          const found = catalog.find(function (m) {
+            return m.id === modelId;
+          });
+          return found ? found.label : modelId;
+        };
+
+        const currentStillExists =
+          currentModelId !== "" && existsIn(data.models, currentModelId);
+        const removedModelId =
+          replacedFrom ||
+          (!catalogWasEmpty && currentModelId && !currentStillExists
+            ? currentModelId
+            : "");
+        // 消えたモデルの表示名は、一覧を作り直す前の geminiModelCatalog から引く
+        const removedLabel = removedModelId
+          ? findLabel(geminiModelCatalog, removedModelId)
+          : "";
+
+        window.applyModelCatalog(data.models);
+
+        if (!catalogWasEmpty && currentStillExists && !replacedFrom) {
+          applyModelAndEffort(
+            modelSelect,
+            effortSelect,
+            currentModelId,
+            currentEffort,
+          );
+        } else if (data.settings) {
+          window.applySettings(data.settings);
+        }
+
+        if (removedModelId && modelSelect && modelSelect.value) {
+          window.showToast(
+            "info",
+            "Geminiモデル一覧を更新しました",
+            "利用していたモデル（" +
+              removedLabel +
+              "）が一覧から削除されたため、" +
+              findLabel(data.models, modelSelect.value) +
+              " に切り替えました。",
+          );
+        }
+      },
+    });
+  };
+
+  /**
+   * サイドメニュー「バージョン情報」の「更新あり」バッジと、スマホのメニューボタンの印を切り替える
+   * @param {boolean} hasUpdate
+   */
+  function setAppUpdateIndicators(hasUpdate) {
+    const badge = document.getElementById("versionUpdateBadge");
+    if (badge) badge.hidden = !hasUpdate;
+    const dot = document.getElementById("mobileUpdateDot");
+    if (dot) dot.hidden = !hasUpdate;
+    const toggle = document.getElementById("menuToggle");
+    if (toggle) {
+      toggle.setAttribute(
+        "aria-label",
+        hasUpdate ? "メニューを開く（新しいバージョンがあります）" : "メニューを開く",
+      );
+    }
+  }
+
+  /**
+   * 現在のバージョン番号を「バージョン情報」ページに表示する
+   * @param {string} version
+   */
+  window.applyAppVersion = function (version) {
+    const el = document.getElementById("app-version-current");
+    if (el && version) el.textContent = "v" + version;
+  };
+
+  /**
+   * バージョン情報（syncAppVersionInfo の data）を「バージョン情報」ページとサイドメニューのバッジに反映する
+   * 外部（公開リポジトリ）由来の値なので、すべて textContent で入れ、URL は safeUrl を通す。
+   * @param {object|null} info
+   */
+  function applyAppUpdateInfo(info) {
+    if (!info || typeof info !== "object") return;
+    window.applyAppVersion(info.currentVersion);
+    setAppUpdateIndicators(Boolean(info.updateAvailable));
+
+    const notice = document.getElementById("app-update-notice");
+    const upToDate = document.getElementById("app-version-uptodate");
+    if (!notice) return;
+
+    if (!info.updateAvailable) {
+      notice.hidden = true;
+      // バージョン情報が取得できたときだけ「最新バージョンです」と出す（未取得なら表示しない）
+      if (upToDate) upToDate.hidden = !info.latestVersion;
+      return;
+    }
+    if (upToDate) upToDate.hidden = true;
+
+    const latestEl = document.getElementById("app-update-latest");
+    if (latestEl) latestEl.textContent = "v" + info.latestVersion;
+    const dateEl = document.getElementById("app-update-date");
+    if (dateEl) {
+      dateEl.textContent = info.releasedAt ? "（" + info.releasedAt + " 公開）" : "";
+    }
+    const notes = Array.isArray(info.notes) ? info.notes : [];
+    const notesEl = document.getElementById("app-update-notes");
+    if (notesEl) {
+      notesEl.innerHTML = "";
+      notes.forEach(function (note) {
+        const li = document.createElement("li");
+        li.textContent = String(note);
+        notesEl.appendChild(li);
+      });
+    }
+    const notesHead = document.getElementById("app-update-notes-head");
+    if (notesHead) notesHead.hidden = notes.length === 0;
+    const linkEl = document.getElementById("app-update-link");
+    const stepOpenEl = document.getElementById("app-update-step-open");
+    const href = window.safeUrl(info.distributionUrl || "");
+    if (linkEl) {
+      if (href) {
+        linkEl.href = href;
+        linkEl.hidden = false;
+      } else {
+        linkEl.removeAttribute("href");
+        linkEl.hidden = true;
+      }
+    }
+    if (stepOpenEl) {
+      stepOpenEl.textContent = href
+        ? "下の「最新の配布版を開く」を押し、表示された確認画面の「コピーを作成」で自分の Google ドライブへコピーします"
+        : "配布元の Google スプレッドシートを開き、「ファイル → コピーを作成」で自分の Google ドライブへコピーします";
+    }
+    notice.hidden = false;
+  }
+
+  /**
+   * 裏で公開リポジトリのバージョン情報を確認し、新しいバージョンがあればサイドメニューにバッジを出し、
+   * 「バージョン情報」ページに変更点と移行手順を表示する
+   * 参照系として非排他・quiet で呼ぶ。トーストは出さない（再コピーするまで続く状態なので、消えないバッジで知らせる）。
+   */
+  window.syncAppVersionInBackground = function () {
+    window.callServer("syncAppVersionInfo", undefined, {
+      operation: "バージョン情報の確認",
+      quiet: true,
+      lockKey: "syncAppVersionInfo",
+      onSuccess: function (response) {
+        const data = response && response.data ? response.data : null;
+        if (!data) return;
+        applyAppUpdateInfo(data);
+      },
+    });
+  };
+
+  /**
+   * 「今すぐ確認」ボタン用：キャッシュ（TTL・失敗クールダウン）を無視して最新のバージョン情報を即時確認する
+   * 参照系として非排他で実行し、ボタン無効化は opts.onStart で行う。
+   */
+  window.checkAppVersionNow = function () {
+    const btn = document.getElementById("checkAppVersionButton");
+    const resetButton = function () {
+      if (!btn) return;
+      btn.disabled = false;
+      btn.innerHTML = '<i class="fas fa-sync-alt" aria-hidden="true"></i> 今すぐ確認';
+    };
+    const sent = window.callServer(
+      "syncAppVersionInfo",
+      { force: true },
+      {
+        operation: "バージョン情報の確認",
+        lockKey: "syncAppVersionInfo",
+        status: "最新のバージョンを確認中...",
+        onStart: function () {
+          if (!btn) return;
+          btn.disabled = true;
+          btn.innerHTML =
+            '<i class="fas fa-sync-alt fa-spin" aria-hidden="true"></i> 確認中...';
+        },
+        onSuccess: function (response) {
+          resetButton();
+          const data = response && response.data ? response.data : null;
+          if (!data) return;
+          applyAppUpdateInfo(data);
+          if (data.fetchFailed) {
+            window.showToast(
+              "warning",
+              "バージョン情報を取得できませんでした",
+              "公開リポジトリから最新のバージョン情報を取得できませんでした。時間をおいて再度お試しください。",
+            );
+          } else if (!data.latestVersion) {
+            window.showToast(
+              "info",
+              "確認先が未設定です",
+              "バージョン情報の取得先 URL が設定されていません。",
+            );
+          } else if (data.updateAvailable) {
+            window.showToast(
+              "info",
+              "新しいバージョンがあります",
+              "新しいバージョン v" + data.latestVersion + " が利用できます。",
+            );
+          } else {
+            window.showToast(
+              "success",
+              "最新バージョンです",
+              "現在のバージョン（v" + data.currentVersion + "）は最新です。",
+            );
+          }
+        },
+        onError: function () {
+          resetButton();
+        },
+      },
+    );
+    if (!sent) {
+      window.showToast(
+        "info",
+        "バージョン情報を確認中",
+        "現在バージョン情報を確認中です。完了までお待ちください。",
+      );
+    }
+  };
+
+  /** システムステータス取得関数 */
+  window.refreshSystemStatus = function () {
+    window.callServer("getSystemStatus", undefined, {
+      operation: "ステータス取得",
+      onSuccess: window.applySystemStatus,
+      onError: applyApiKeyStatusError,
+    });
+  };
+
+  /**
+   * 検索式生成・調整モデル設定を読み込む
+   * @param {function(): void} [onComplete] - 読み込み完了後（または失敗後）のコールバック
+   */
+  window.refreshSettings = function (onComplete) {
+    const done = createOnceCallback(onComplete);
+    const sent = window.callServer("loadSettings", undefined, {
+      operation: "設定読み込み",
+      lockKey: "loadSettings",
+      raw: true,
+      onSuccess: function (settings) {
+        if (window.applySettings(settings)) {
+          window.updateStatus("設定を読み込みました。", "info");
+        } else {
+          window.showToast(
+            "warning",
+            "設定読み込み失敗",
+            "設定の読み込みに失敗しました。デフォルト値を使用します。",
+          );
+        }
+        done();
+      },
+      onError: function () {
+        done();
+      },
+    });
+    // 同じ lockKey の読み込みが実行中で送信されなかったときも、コールバックを必ず呼ぶ
+    if (!sent) done();
+  };
+
+  // ============================================================
+  // DOMContentLoaded 内：イベントリスナーの登録
+  // ============================================================
+
+  document.addEventListener("DOMContentLoaded", function () {
+    const apiKeysForm = document.getElementById("api-keys-form");
+    const geminiApiKeyInput = document.getElementById("gemini-api-key");
+    const ncbiApiKeyInput = document.getElementById("ncbi-api-key");
+    const saveModelsButton = document.getElementById("saveModelsButton");
+    const searchFormulaModelSelect = document.getElementById(
+      "search-formula-model",
+    );
+    const searchFormulaEffortSelect = document.getElementById(
+      "search-formula-effort",
+    );
+
+    if (searchFormulaModelSelect && searchFormulaEffortSelect) {
+      searchFormulaModelSelect.addEventListener("change", function () {
+        rebuildEffortOptions(
+          searchFormulaEffortSelect,
+          searchFormulaModelSelect.value,
+          searchFormulaEffortSelect.value,
+        );
+      });
+    }
+
+    // --- APIキー保存フォーム処理 ---
+    if (apiKeysForm && geminiApiKeyInput && ncbiApiKeyInput) {
+      apiKeysForm.addEventListener("submit", function (event) {
+        event.preventDefault();
+        const geminiApiKey = geminiApiKeyInput.value.trim();
+        const ncbiApiKey = ncbiApiKeyInput.value.trim();
+        if (!geminiApiKey && !ncbiApiKey) {
+          window.showToast(
+            "info",
+            "入力なし",
+            "保存するAPIキーが入力されていません。",
+          );
+          return;
+        }
+        window.callServer(
+          "updateApiKeys",
+          { geminiApiKey: geminiApiKey, ncbiApiKey: ncbiApiKey },
+          {
+            operation: "APIキー保存",
+            lockKey: "updateApiKeys",
+            exclusive: true,
+            status: "APIキーを保存中...",
+            onSuccess: function (response) {
+              geminiApiKeyInput.value = "";
+              ncbiApiKeyInput.value = "";
+              if (response && response.data && response.data.apiKeyStatus) {
+                window.applyApiKeyStatus(response.data.apiKeyStatus);
+              }
+              window.updateStatus("APIキーが保存されました。", "success");
+              window.showToast(
+                "success",
+                "APIキー保存完了",
+                response.message || "APIキーが正常に保存されました。",
+              );
+              window.refreshSystemStatus();
+            },
+          },
+        );
+      });
+    }
+
+    // --- APIキー削除（確認モーダルを挟む） ---
+    const deleteApiKeyModal = document.getElementById("deleteApiKeyModal");
+    const deleteApiKeyNameEl = document.getElementById("delete-api-key-name");
+    // 確認モーダルで削除しようとしているキー（{ target, label }）
+    let pendingApiKeyDelete = null;
+    [
+      ["deleteGeminiApiKeyButton", "gemini", "Gemini API キー"],
+      ["deleteNcbiApiKeyButton", "ncbi", "NCBI API キー"],
+    ].forEach(function ([buttonId, target, label]) {
+      const button = document.getElementById(buttonId);
+      if (!button || !deleteApiKeyModal) return;
+      button.addEventListener("click", function () {
+        pendingApiKeyDelete = { target: target, label: label };
+        if (deleteApiKeyNameEl) deleteApiKeyNameEl.textContent = label;
+        deleteApiKeyModal.classList.add("show");
+      });
+    });
+    ["closeDeleteApiKeyModal", "cancelDeleteApiKeyButton"].forEach(
+      function (buttonId) {
+        const button = document.getElementById(buttonId);
+        if (!button) return;
+        button.addEventListener("click", function () {
+          deleteApiKeyModal.classList.remove("show");
+        });
+      },
+    );
+    const confirmDeleteApiKeyButton = document.getElementById(
+      "confirmDeleteApiKeyButton",
+    );
+    if (confirmDeleteApiKeyButton) {
+      confirmDeleteApiKeyButton.addEventListener("click", function () {
+        if (!pendingApiKeyDelete || window.notifyIfExclusiveJobBusy()) return;
+        const { target, label } = pendingApiKeyDelete;
+        pendingApiKeyDelete = null;
+        deleteApiKeyModal.classList.remove("show");
+        window.callServer(
+          "deleteApiKey",
+          { target: target },
+          {
+            operation: "APIキー削除",
+            lockKey: "deleteApiKey",
+            exclusive: true,
+            status: `${label} を削除中...`,
+            onSuccess: function (response) {
+              if (response && response.data && response.data.apiKeyStatus) {
+                window.applyApiKeyStatus(response.data.apiKeyStatus);
+              }
+              window.updateStatus("APIキーが削除されました。", "success");
+              window.showToast(
+                "success",
+                "APIキー削除完了",
+                response.message || `${label} を削除しました。`,
+              );
+            },
+          },
+        );
+      });
+    }
+
+    // --- モデル設定保存ボタン処理 ---
+    if (saveModelsButton && searchFormulaModelSelect) {
+      saveModelsButton.addEventListener("click", function () {
+        window.callServer(
+          "saveModelSettings",
+          {
+            searchFormulaModel: searchFormulaModelSelect.value,
+            searchFormulaEffort: searchFormulaEffortSelect
+              ? searchFormulaEffortSelect.value
+              : "",
+          },
+          {
+            operation: "モデル設定保存",
+            lockKey: "saveModelSettings",
+            exclusive: true,
+            status: "モデル設定を保存中...",
+            onSuccess: function (response) {
+              window.updateStatus("モデル設定が保存されました。", "success");
+              window.showToast(
+                "success",
+                "設定保存完了",
+                response.message || "Geminiモデル設定が正常に保存されました。",
+              );
+            },
+          },
+        );
+      });
+    }
+    // --- バージョン情報「今すぐ確認」ボタン処理 ---
+    const checkAppVersionButton = document.getElementById(
+      "checkAppVersionButton",
+    );
+    if (checkAppVersionButton) {
+      checkAppVersionButton.addEventListener("click", function () {
+        window.checkAppVersionNow();
+      });
+    }
+  }); // End of DOMContentLoaded
+  })();
+</script>

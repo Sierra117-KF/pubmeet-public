@@ -1,0 +1,92 @@
+<!-- バージョン情報ページ -->
+<div class="page" id="version-info">
+  <div class="page-header">
+    <h2><i class="fas fa-code-branch"></i> バージョン情報</h2>
+    <p class="page-subtitle">
+      現在使用している PubMeet のバージョンと、新しいバージョンが公開されているかを確認できます。
+    </p>
+  </div>
+
+  <div class="section">
+    <div class="settings-section">
+      <h3><i class="fas fa-tag"></i> 現在のバージョン</h3>
+      <div class="version-current-row">
+        <p class="version-current-line">
+          <strong id="app-version-current">確認中...</strong>
+          <span class="version-status-chip is-latest" id="app-version-uptodate" hidden>
+            <i class="fas fa-check-circle" aria-hidden="true"></i> 最新バージョンです
+          </span>
+        </p>
+        <button
+          type="button"
+          class="btn btn-outline btn-sm"
+          id="checkAppVersionButton"
+        >
+          <i class="fas fa-sync-alt" aria-hidden="true"></i>
+          今すぐ確認
+        </button>
+      </div>
+      <p class="form-text-description">
+        コピーしたスプレッドシートには、アプリ本体の修正や新機能は自動では反映されません（自動で更新されるのは Gemini のモデル一覧のみです）。新しいバージョンが公開されると、サイドメニューの「バージョン情報」に「更新あり」のバッジが表示され、このページに変更点と移行手順が案内されます。
+      </p>
+    </div>
+
+    <!-- 新しいバージョンがあるときだけ JS が表示する。バージョン番号・変更点・リンクは JS が textContent で入れる -->
+    <div class="settings-section app-update-notice" id="app-update-notice" hidden>
+      <h3>
+        <i class="fas fa-arrow-circle-up" aria-hidden="true"></i>
+        <span>新しいバージョン <span id="app-update-latest"></span> が利用できます</span>
+        <span class="app-update-notice-date" id="app-update-date"></span>
+      </h3>
+      <p class="app-update-subhead" id="app-update-notes-head">変更点</p>
+      <ul class="app-update-notes" id="app-update-notes"></ul>
+
+      <p class="app-update-subhead">新しいバージョンへの移行</p>
+      <p class="form-text-description">
+        新しいバージョンを使うには、配布版をコピーし直します。これまでの論文データ（データベースシート）は、シートのコピー機能で新しいスプレッドシートへ移行できます。
+      </p>
+      <ol class="app-update-steps">
+        <li id="app-update-step-open">下の「最新の配布版を開く」を押し、表示された確認画面の「コピーを作成」で自分の Google ドライブへコピーします</li>
+        <li>新しいコピーで「拡張機能 → Apps Script」を開いてウェブアプリとしてデプロイし、PubMeet の「システム設定」ページで API キーを再設定します</li>
+        <li>これまでのスプレッドシートでデータベースシートのタブを右クリックし、「コピー先 → 既存のスプレッドシート」から新しいコピーを選びます。コピー後にシート名へ付く「のコピー」を削除し、元の名前に戻します</li>
+      </ol>
+      <p class="form-text-description">
+        詳しい手順はマニュアルの「初期設定 → 新しいバージョンへの移行」を参照してください。
+      </p>
+      <a
+        class="btn btn-primary"
+        id="app-update-link"
+        href="#"
+        target="_blank"
+        rel="noopener noreferrer"
+        hidden
+      >
+        <i class="fas fa-external-link-alt" aria-hidden="true"></i>
+        最新の配布版を開く
+      </a>
+    </div>
+
+    <div class="settings-section">
+      <h3><i class="fas fa-scale-balanced" aria-hidden="true"></i> 開発者・ライセンス・出典</h3>
+      <p class="form-text-description">
+        <strong>PubMeet — Copyright (C) 2025-2026 Sierra117-KF</strong>
+      </p>
+      <p class="form-text-description">
+        PubMeet は
+        <a href="https://www.gnu.org/licenses/agpl-3.0.html" target="_blank" rel="noopener noreferrer">GNU AGPL v3.0</a>
+        で公開しているフリーソフトウェアです。このライセンスの条件に従って、誰でも利用・改変・再配布できます。法律で認められる範囲で、いかなる保証もありません。ソースコードは
+        <a href="https://github.com/Sierra117-KF/pubmeet-public" target="_blank" rel="noopener noreferrer">公開リポジトリ</a>
+        に、ライセンスの全文はマニュアルの「ライセンス」にあります。
+      </p>
+      <p class="form-text-description">
+        書誌情報とアブストラクトは NCBI E-utilities を通じて PubMed<sup>®</sup> から取得しています。Courtesy of the U.S. National Library of Medicine.
+      </p>
+      <p class="form-text-description">
+        PubMed<sup>®</sup>、MEDLINE<sup>®</sup>、MeSH<sup>®</sup> は米国国立医学図書館（NLM）の登録商標です。Google、Gemini、Google Apps Script は Google LLC の商標です。PubMeet は個人が開発した独立したツールであり、NLM、NCBI、Google が提供・承認・推奨するものではありません。
+      </p>
+      <p class="form-text-description">
+        臨床判断に使わないことなどの免責事項は、マニュアルの「免責事項と出典」を参照してください。
+      </p>
+    </div>
+  </div>
+</div>

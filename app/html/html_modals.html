@@ -1,0 +1,438 @@
+<!-- コピー完了の読み上げ用（画面ではボタン自体の表示が変わる。文は html_js_main が入れる） -->
+<div class="visually-hidden" id="copyAnnouncer" aria-live="polite"></div>
+
+<!-- 画面右下フローティング通知ドック（唯一の通知領域。全画面スピナー・進捗モーダルは使わない） -->
+<div class="floating-notifications" id="floatingNotifications">
+  <!-- 上段: 一時通知トースト（完了・エラー・警告・入力エラー・排他待機案内） -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <!-- 下段: ステータス表示 兼 実行中進捗カード。
+       排他ジョブ実行中は html_js_jobs.html の beginExclusiveJob が、処理名・経過時間・工程テキスト・
+       進捗バー・補足注記・中断ボタンを持つ構造へ描き直す -->
+  <div class="app-status-bar" id="appStatusBar">
+    <div
+      id="statusMessage"
+      class="status-message info"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="status-icon">
+        <i class="fas fa-info-circle" aria-hidden="true"></i>
+      </div>
+      <div class="status-content">
+        <div class="status-label">ステータス</div>
+        <div class="status-text">システムを初期化中...</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 論文詳細表示モーダル -->
+<div
+  class="modal"
+  id="paperModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="modal-paper-title"
+>
+  <div class="modal-content paper-modal-content">
+    <div class="modal-header paper-modal-header">
+      <div class="paper-modal-heading">
+        <!-- 検索結果から開いたときだけ JS が表示する。文言と選択状態は syncModalSelectionButton が入れる -->
+        <label
+          class="modal-select-toggle"
+          id="modal-toggle-select"
+          for="modal-toggle-select-checkbox"
+          title="保存選択を切り替え（キーボード: S）"
+          style="display: none"
+        >
+          <input type="checkbox" id="modal-toggle-select-checkbox" />
+          <span
+            ><span id="modal-toggle-select-label">保存対象に含める</span
+            ><span class="label-desktop-only"> (S)</span></span
+          >
+        </label>
+        <div class="paper-modal-badges">
+          <span class="paper-number" id="modal-paper-number"
+            >#1</span
+          >
+          <span
+            class="paper-modal-pmc-pill"
+            id="modal-paper-pmc-badge"
+            style="display: none"
+          >
+            <i class="fas fa-book-open" aria-hidden="true"></i>
+            PMC全文公開
+          </span>
+          <span class="paper-modal-source-pill" id="modal-paper-source-badge"
+            >検索結果</span
+          >
+        </div>
+        <h3 id="modal-paper-title">論文タイトル</h3>
+      </div>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+
+    <!-- 開いたら本文にフォーカスし、↑↓・PageUp/Down・Space で本文をスクロールできるようにする
+         （先頭の「保存対象に含める」のチェックに当てると Space で選択が切り替わるため） -->
+    <div
+      class="modal-body paper-modal-body"
+      id="paperModalBody"
+      tabindex="-1"
+      data-modal-autofocus
+    >
+      <!-- 書誌情報サマリー -->
+      <div class="paper-detail-meta">
+        <div class="paper-detail-meta-row paper-detail-journal-row">
+          <div class="paper-detail-meta-item paper-detail-journal">
+            <span class="paper-detail-meta-label">
+              <i class="fas fa-book" aria-hidden="true"></i> ジャーナル
+            </span>
+            <p class="paper-detail-meta-value" id="modal-paper-journal">
+              ジャーナル名
+            </p>
+          </div>
+          <div class="paper-detail-meta-item paper-detail-year">
+            <span class="paper-detail-meta-label">
+              <i class="fas fa-calendar-alt" aria-hidden="true"></i> 出版年
+            </span>
+            <p
+              class="paper-detail-meta-value paper-detail-year-value"
+              id="modal-paper-year"
+            >
+              2023
+            </p>
+            <!-- 撤回情報バッジ（撤回はまれなので出版年の右に小さく出す。詳しい説明は title） -->
+            <span
+              class="modal-retraction-badge"
+              id="modal-retraction-badge"
+              style="display: none"
+            ></span>
+          </div>
+        </div>
+        <div class="paper-detail-meta-row">
+          <div class="paper-detail-meta-item">
+            <span class="paper-detail-meta-label">
+              <i class="fas fa-users" aria-hidden="true"></i> 著者
+            </span>
+            <p class="paper-detail-meta-value" id="modal-paper-authors">
+              著者情報
+            </p>
+          </div>
+        </div>
+        <div
+          class="paper-detail-meta-row"
+          id="modal-paper-pubtypes-row"
+        >
+          <div class="paper-detail-meta-item">
+            <span class="paper-detail-meta-label">
+              <i class="fas fa-flask" aria-hidden="true"></i> 研究デザイン
+            </span>
+            <div class="modal-pubtypes-wrap" id="modal-paper-pubtypes"></div>
+            <p class="modal-pubtypes-raw" id="modal-paper-pubtypes-raw" style="display: none"></p>
+          </div>
+        </div>
+        <div
+          class="paper-detail-meta-row"
+          id="modal-paper-keyword-row"
+          style="display: none"
+        >
+          <div class="paper-detail-meta-item">
+            <span class="paper-detail-meta-label">
+              <i class="fas fa-tag" aria-hidden="true"></i> 検索ワード
+            </span>
+            <p
+              class="paper-detail-meta-value paper-detail-keyword-value"
+              id="modal-paper-keyword"
+            ></p>
+          </div>
+        </div>
+      </div>
+
+      <!-- アブストラクト（日本語訳がある場合は 日 → 英 の順で表示） -->
+      <div class="paper-detail-abstract-section">
+        <div class="paper-detail-section-header paper-abstract-section-header">
+          <span class="paper-detail-section-title">
+            <i class="fas fa-align-left" aria-hidden="true"></i> アブストラクト
+          </span>
+          <div class="paper-abstract-actions" id="modal-abstract-actions">
+            <span
+              class="modal-translation-note"
+              id="modal-translation-note"
+              style="display: none"
+            ></span>
+            <button
+              type="button"
+              class="btn btn-outline btn-sm paper-translate-btn"
+              id="toggleAbstractTranslationButton"
+              aria-expanded="false"
+              aria-controls="modal-paper-translation-panel"
+              title="アブストラクトを日本語に翻訳してシートに保存する（キーボード: T）"
+            >
+              <i class="fas fa-language" aria-hidden="true"></i>
+              <span id="toggleAbstractTranslationLabel"
+                >アブストラクト翻訳 (T)</span
+              >
+            </button>
+            <button
+              type="button"
+              class="btn btn-outline btn-sm paper-copy-btn"
+              id="copyAbstractButton"
+              aria-label="アブストラクトをコピー"
+            >
+              <i class="fas fa-copy" aria-hidden="true"></i>
+              <span id="copyAbstractButtonLabel">コピー</span>
+            </button>
+          </div>
+        </div>
+        <div
+          class="modal-translation-panel"
+          id="modal-paper-translation-panel"
+          aria-live="polite"
+          style="display: none"
+        >
+          <div class="modal-translation-header">
+            <span class="modal-translation-title">
+              <i class="fas fa-language" aria-hidden="true"></i>
+              <span id="modal-translation-title-text">日本語訳</span>
+            </span>
+            <!-- 日本語訳を開いている間は、トグルボタン（日本語訳を隠す）がここへ移る -->
+            <div
+              class="modal-translation-actions"
+              id="modal-translation-actions"
+            >
+              <button
+                type="button"
+                class="btn btn-outline btn-sm paper-copy-btn"
+                id="copyTranslationButton"
+                aria-label="日本語訳をコピー"
+                style="display: none"
+              >
+                <i class="fas fa-copy" aria-hidden="true"></i>
+                <span>訳文をコピー</span>
+              </button>
+            </div>
+          </div>
+          <div
+            class="modal-abstract-box modal-translation-box"
+            id="modal-paper-translation"
+          ></div>
+        </div>
+        <div class="modal-original-panel">
+          <div
+            class="modal-original-header"
+            id="modal-original-header"
+            style="display: none"
+          >
+            <span class="modal-original-title">
+              <i class="fas fa-file-lines" aria-hidden="true"></i>
+              <span>原文（英語）</span>
+            </span>
+            <div class="modal-original-actions" id="modal-original-actions"></div>
+          </div>
+          <div class="modal-abstract-box" id="modal-paper-abstract">
+            アブストラクト内容
+          </div>
+        </div>
+      </div>
+
+      <!-- 外部リンク＆引用コピー -->
+      <div class="paper-detail-links-section" id="modal-links-section">
+        <div class="paper-detail-section-header">
+          <span class="paper-detail-section-title">
+            <i class="fas fa-globe" aria-hidden="true"></i> 外部リンク・引用
+          </span>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm paper-copy-btn"
+            id="copyCitationButton"
+            title="この論文の引用テキスト（Vancouver形式）をコピー"
+          >
+            <i class="fas fa-quote-right" aria-hidden="true"></i>
+            <span>引用をコピー</span>
+          </button>
+        </div>
+        <div class="paper-detail-links">
+          <a
+            href="#"
+            class="paper-ext-link paper-pmc-link"
+            id="modal-pmc-link"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <i class="fas fa-book-open" aria-hidden="true"></i>
+            <span>PMCで全文を読む</span>
+            <i
+              class="fas fa-arrow-up-right-from-square paper-ext-arrow"
+              aria-hidden="true"
+            ></i>
+          </a>
+          <a
+            href="#"
+            class="paper-ext-link"
+            id="modal-pubmed-link"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <i class="fas fa-file-medical" aria-hidden="true"></i>
+            <span>PubMed</span>
+            <i
+              class="fas fa-arrow-up-right-from-square paper-ext-arrow"
+              aria-hidden="true"
+            ></i>
+          </a>
+          <a
+            href="#"
+            class="paper-ext-link"
+            id="modal-doi-link"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <i class="fas fa-link" aria-hidden="true"></i>
+            <span>DOI</span>
+            <i
+              class="fas fa-arrow-up-right-from-square paper-ext-arrow"
+              aria-hidden="true"
+            ></i>
+          </a>
+        </div>
+      </div>
+
+      <!-- 芋づる式探索（NCBI eLink API） -->
+      <div
+        class="paper-detail-elink-section"
+        id="modal-elink-section"
+        style="display: none"
+      >
+        <div class="paper-detail-section-header">
+          <span class="paper-detail-section-title">
+            <i class="fas fa-diagram-project" aria-hidden="true"></i>
+            関連論文を探索（芋づる式探索 / PubMed eLink）
+          </span>
+        </div>
+        <div class="paper-elink-buttons">
+          <button
+            type="button"
+            class="btn btn-outline btn-sm modal-elink-btn"
+            id="modal-elink-similar-btn"
+            data-elink-mode="similar"
+          >
+            <i class="fas fa-clone" aria-hidden="true"></i>
+            <span>類似論文（Similar）</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm modal-elink-btn"
+            id="modal-elink-citedin-btn"
+            data-elink-mode="citedin"
+          >
+            <i class="fas fa-quote-left" aria-hidden="true"></i>
+            <span>被引用論文（Cited by）</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-sm modal-elink-btn"
+            id="modal-elink-refs-btn"
+            data-elink-mode="refs"
+          >
+            <i class="fas fa-book-bookmark" aria-hidden="true"></i>
+            <span>参考文献（References）</span>
+          </button>
+        </div>
+        <p class="paper-elink-disclaimer">
+          <i class="fas fa-info-circle" aria-hidden="true"></i>
+          被引用論文・参考文献は、PubMed に登録されている引用情報だけを表示します。実際には引用や参考文献があっても、0 件になったり一部しか出なかったりすることがあります。
+        </p>
+      </div>
+    </div>
+
+    <div class="modal-footer paper-modal-footer">
+      <button
+        type="button"
+        id="prevPaperButton"
+        class="modal-nav-button"
+        title="前の論文へ（キーボード: ←）"
+      >
+        <i class="fas fa-chevron-left" aria-hidden="true"></i>
+        <span>前の論文</span>
+      </button>
+      <div class="modal-nav-center">
+        <span class="modal-paper-counter" id="modal-paper-counter">1 / 1</span>
+        <span class="modal-key-hint" id="modal-key-hint" aria-hidden="true"
+          >← / → で移動・T で対訳</span
+        >
+      </div>
+      <button
+        type="button"
+        id="nextPaperButton"
+        class="modal-nav-button"
+        title="次の論文へ（キーボード: →）"
+      >
+        <span>次の論文</span>
+        <i class="fas fa-chevron-right" aria-hidden="true"></i>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- PubMed_Output 上書き確認モーダル（eLink探索時） -->
+<div
+  class="modal modal-elevated"
+  id="overwriteOutputConfirmModal"
+  role="dialog"
+  aria-modal="true"
+  aria-labelledby="overwrite-output-modal-title"
+>
+  <div class="modal-content modal-content-sm">
+    <div class="modal-header">
+      <h3 id="overwrite-output-modal-title">
+        <i
+          class="fas fa-exclamation-triangle modal-title-icon modal-title-icon--warning"
+          aria-hidden="true"
+        ></i>
+        現在の検索結果を上書きしますか？
+      </h3>
+      <button
+        type="button"
+        class="close-modal"
+        id="closeOverwriteOutputModal"
+        aria-label="閉じる"
+      >
+        <i class="fas fa-times" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p id="overwrite-output-confirm-message">
+        現在の検索結果（PubMed_Output）を上書きして新しい論文一覧を取得します。よろしいですか？
+      </p>
+      <p class="modal-warning-text">
+        <i class="fas fa-info-circle" aria-hidden="true"></i>
+        まだデータベースへ保存していない論文がある場合は、先に保存してから実行してください（論文の取得まで進んだ検索は、「検索履歴」から条件・検索式の復元や再取得ができます。作業中の中核検索式はそのまま残ります）。
+      </p>
+    </div>
+    <div class="modal-footer">
+      <button
+        type="button"
+        class="btn btn-outline"
+        id="cancelOverwriteOutputButton"
+      >
+        キャンセル
+      </button>
+      <button
+        type="button"
+        class="btn btn-primary"
+        id="confirmOverwriteOutputButton"
+      >
+        <i class="fas fa-check" aria-hidden="true"></i>
+        上書きして取得
+      </button>
+    </div>
+  </div>
+</div>
